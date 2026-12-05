@@ -64,6 +64,8 @@ PRESETS: list[tuple[str, str, str]] = [
     ("1h", "1 hour", "3"),
     ("2h", "2 hours", "4"),
     ("4h", "4 hours", "5"),
+    ("5m", "5 minutes", "6"),
+    ("10m", "10 minutes", "7"),
     ("tomorrow", "tomorrow 9:00 AM", "t"),
 ]
 
@@ -896,7 +898,7 @@ def cmd_apply(args: list[str]) -> None:
 
 
 HELP = (
-    "enter snooze/go   1-5/t quick preset   u/x unsnooze\n"
+    "enter snooze/go   1-7/t quick preset   u/x unsnooze\n"
     "/ custom duration or note (e.g. '45m' or '30m check CI')   esc/q close"
 )
 
@@ -929,7 +931,7 @@ def cmd_ui(args: list[str]) -> None:
         target_flags += f" -b {shlex.quote(block_id)}"
 
     reload_cmd = f"reload({me} list{target_flags})+transform-header({me} header{target_flags} {{2}} {{q}})+clear-selection"
-    normal_keys = "1,2,3,4,5,t,u,x,q,j,k,/"
+    normal_keys = ",".join([*(hk for _, _, hk in PRESETS), "u", "x", "q", "j", "k", "/"])
 
     def run_or_reload(subcmd: str) -> str:
         return f"transform:{me} {subcmd} >/dev/null && echo abort || echo {shlex.quote(reload_cmd)}"

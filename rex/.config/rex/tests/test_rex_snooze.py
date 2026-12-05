@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import os
 import signal
+import subprocess
 import threading
 import time
 from datetime import datetime
@@ -61,6 +62,27 @@ def test_picker_reports_fzf_error(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "SNOOZES_FILE", tmp_path / "snoozes.json")
     with pytest.raises(mod.RexError, match="fzf"):
         mod.cmd_ui([])
+
+
+@pytest.mark.parametrize(("key", "duration"), [("6", "5m"), ("7", "10m")])
+def test_picker_offers_short_presets(key, duration, tmp_path, monkeypatch):
+    monkeypatch.setenv("REX_SNOOZE_DIR", str(tmp_path))
+    mod = load_module()
+    monkeypatch.setattr(mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def check_fzf(argv, *, input, **kwargs):
+        rows = [row.split("\t") for row in input.splitlines()]
+        assert any(f"[{key}]" in row[0] and row[1] == f"preset:{duration}" for row in rows)
+
+        bindings = dict(arg.removeprefix("--bind=").split(":", 1) for arg in argv if arg.startswith("--bind="))
+        assert f"preset:{duration} {{q}}" in bindings[key]
+        for event, action in [("/", "unbind"), ("esc", "rebind")]:
+            keys = bindings[event].split(f"{action}(", 1)[1].split(")", 1)[0]
+            assert key in keys.split(",")
+        return subprocess.CompletedProcess(argv, 130)
+
+    monkeypatch.setattr(mod.subprocess, "run", check_fzf)
+    mod.cmd_ui([])
 
 
 def test_tty_writer_emits_output_to_pty_master():
