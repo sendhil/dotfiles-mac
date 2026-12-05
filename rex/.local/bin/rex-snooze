@@ -59,13 +59,13 @@ DIM, BOLD, RESET = "\033[2m", "\033[1m", "\033[0m"
 GREEN, BLUE, YELLOW, RED, CYAN = "\033[32m", "\033[34m", "\033[33m", "\033[31m", "\033[36m"
 
 PRESETS: list[tuple[str, str, str]] = [
+    ("5m", "5 minutes", "6"),
+    ("10m", "10 minutes", "7"),
     ("15m", "15 minutes", "1"),
     ("30m", "30 minutes", "2"),
     ("1h", "1 hour", "3"),
     ("2h", "2 hours", "4"),
     ("4h", "4 hours", "5"),
-    ("5m", "5 minutes", "6"),
-    ("10m", "10 minutes", "7"),
     ("tomorrow", "tomorrow 9:00 AM", "t"),
 ]
 

@@ -64,6 +64,24 @@ def test_picker_reports_fzf_error(tmp_path, monkeypatch):
         mod.cmd_ui([])
 
 
+def test_picker_lists_presets_shortest_first(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("REX_SNOOZE_DIR", str(tmp_path))
+    mod = load_module()
+
+    mod.cmd_list([])
+
+    assert [row.split("\t")[1] for row in capsys.readouterr().out.splitlines()] == [
+        "preset:5m",
+        "preset:10m",
+        "preset:15m",
+        "preset:30m",
+        "preset:1h",
+        "preset:2h",
+        "preset:4h",
+        "preset:tomorrow",
+    ]
+
+
 @pytest.mark.parametrize(("key", "duration"), [("6", "5m"), ("7", "10m")])
 def test_picker_offers_short_presets(key, duration, tmp_path, monkeypatch):
     monkeypatch.setenv("REX_SNOOZE_DIR", str(tmp_path))
