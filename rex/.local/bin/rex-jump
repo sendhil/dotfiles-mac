@@ -1,0 +1,756 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""rex-jump: a hint board for jumping to any Rex tab in one or two keys.
+
+Every tab in every session gets a label. Press the label to go there.
+Labels stick to a tab until it closes, so frequent ones become muscle memory.
+
+With --bar the labels are shown on Rex's own tabs ("[k] name") while a small
+strip waits for the key, and the names are put back afterwards.
+
+Keys
+  a-z        jump (two-key labels start with z x c v b n m)
+  ?          with --bar, grow the strip into the board
+  /          search by name, directory, program or title, across every pane
+  enter      in search, jump to the highlighted tab
+  up/down    scroll the board; in search, move the highlight (also ctrl-p / ctrl-n)
+  esc        leave search or a two-key prefix, or close the board
+
+Usage
+  rex-jump [ui] [--bar] [--search] [--client CLIENT]   open the board, or the strip with --bar
+           [--close-pane]                              and close the pane it ran in when done
+  rex-jump list                                        print the labelled tabs
+  rex-jump restore                                     put back tab names a killed --bar run left behind
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import tty
+import unicodedata
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+STATE_DIR = Path(os.environ.get("REX_JUMP_DIR", Path.home() / ".local/share/rex-jump"))
+LABELS_FILE = STATE_DIR / "labels.json"
+HINTED_FILE = STATE_DIR / "hinted.json"  # Real tab names while --bar shows labels on them.
+LOCK_FILE = STATE_DIR / "lock"  # Held while a strip, or a rename it started, is alive.
+BOARD_BOUNDS = [0.08, 0.08, 0.84, 0.84]
+
+# One-key labels never start a two-key label, so no key press is ambiguous.
+SINGLE = "asdfghjklqwertyuiop"
+PREFIX = "zxcvbnm"
+SECOND = "asdfghjklqwertyuiopzxcvbnm"
+ALL_LABELS = list(SINGLE) + [p + s for p in PREFIX for s in SECOND]
+
+SHELLS = {"zsh", "bash", "fish", "sh", "dash", "nu", "tcsh", "ksh", "login"}
+DEFAULT_TAB_NAME = re.compile(r"^Window [0-9a-f]{8}$")
+# Most urgent first; mirrors jump_attention's order in init.lua.
+STATE_RANK = {"blocked": 1, "error": 2, "failed": 2, "done": 3, "working": 4}
+GLYPH = {"blocked": ("●", "31"), "error": ("✖", "31"), "failed": ("✖", "31"),
+         "done": ("✔", "32"), "working": ("…", "33"), "snoozed": ("z", "2")}
+
+# A script is attached to its own session only, so attach to the rest to read them.
+GATHER_LUA = r"""
+local T = "com.superlogical.terminal"
+local out = {}
+for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
+  local sid = s.session_id
+  local view = rex.session.view{ session_id = sid }
+  if not view then
+    rex.session.attach{ session_id = sid }
+    view = rex.session.view{ session_id = sid }
+  end
+  local tabs = {}
+  local unread = view == nil
+  for _, w in ipairs((view and view.windows) or {}) do
+    local panes = {}
+    for _, l in ipairs(w.layers or {}) do
+      for _, b in ipairs(l.blocks or {}) do
+        if b.creator_name == T then
+          local arg = { session_id = sid, block_id = b.block_id }
+          local st = rex.block.call(T, "program_status", arg)
+          local proc = rex.block.call(T, "process", arg)
+          local title = rex.block.call(T, "title", arg)
+          local fg = (proc and proc.foreground) or {}
+          local states = {}
+          for _, rec in ipairs((st and st.records) or {}) do
+            states[#states + 1] = { id = rec.id, state = rec.state }
+          end
+          panes[#panes + 1] = {
+            block_id = b.block_id, states = states, title = title and title.title,
+            program = fg.argv0 or fg.name, cwd = fg.cwd, home = proc and proc.home,
+          }
+        end
+      end
+    end
+    tabs[#tabs + 1] = { window_id = w.window_id, label = w.label, focused_block_id = w.focused_block_id, panes = panes }
+  end
+  out[#out + 1] = { session_id = sid, label = s.label, tabs = tabs, unread = unread }
+end
+return { sessions = out }
+"""
+
+
+# Sets tab names; args.items is a list of {window_id, expect, label}. A tab is renamed
+# only while it is still called `expect`, so a name someone changed meanwhile is left alone.
+# A tab that has closed, or moved to another session, is found or skipped by its ID.
+RENAME_LUA = r"""
+local failed, where, names = 0, {}, {}
+for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
+  local sid = s.session_id
+  local view = rex.session.view{ session_id = sid }
+  if not view then
+    rex.session.attach{ session_id = sid }
+    view = rex.session.view{ session_id = sid }
+  end
+  if not view then failed = failed + 1 end
+  for _, w in ipairs((view and view.windows) or {}) do
+    where[w.window_id], names[w.window_id] = sid, w.label
+  end
+end
+for _, item in ipairs(rex.args.items or {}) do
+  local sid = where[item.window_id]
+  if sid and names[item.window_id] == item.expect then
+    local _, err = rex.call("session.set_window_label", { session_id = sid, window_id = item.window_id, label = item.label })
+    if err and not tostring(err):find("not_found", 1, true) then failed = failed + 1 end
+  end
+end
+return { failed = failed }
+"""
+
+
+@dataclass
+class Tab:
+    session_id: str
+    session: str
+    window_id: str
+    name: str
+    detail: str
+    state: str | None = None
+    current: bool = False
+    panes: tuple[str, ...] = ()  # what the tab's other panes are running, for search
+    label: str = ""  # the tab's name in Rex
+
+    @property
+    def haystack(self) -> str:
+        return " ".join((self.session, self.name, self.detail, *self.panes)).lower()
+
+
+# ---------------------------------------------------------------- data
+
+def as_list(value) -> list:
+    """Lua encodes an empty table as {}."""
+    return value if isinstance(value, list) else []
+
+
+def gather() -> dict:
+    proc = subprocess.run(["rex", "do", "-e", GATHER_LUA], capture_output=True, text=True, timeout=15)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or "rex do failed")
+    return json.loads(proc.stdout)
+
+
+def pane_state(pane: dict) -> str | None:
+    best = None
+    for rec in as_list(pane.get("states")):
+        state = rec.get("state")
+        if rec.get("id") == "rex.snooze" and state == "idle":
+            return "snoozed"
+        if state in STATE_RANK and (best is None or STATE_RANK[state] < STATE_RANK[best]):
+            best = state
+    return best
+
+
+def tilde(path: str, home: str | None) -> str:
+    if home and (path == home or path.startswith(home + "/")):
+        return "~" + path[len(home):]
+    return path
+
+
+def describe(pane: dict) -> tuple[str, str, str]:
+    cwd = tilde(pane.get("cwd") or "", pane.get("home"))
+    program = os.path.basename((pane.get("program") or "").lstrip("-"))
+    return cwd, "" if program in SHELLS else program, (pane.get("title") or "").strip()
+
+
+def build_tabs(data: dict, me: str | None = None) -> list[Tab]:
+    """Flatten sessions into tabs. `me` is the board's own pane; its tab is the current one."""
+    tabs = []
+    for s in as_list(data.get("sessions")):
+        for w in as_list(s.get("tabs")):
+            panes = as_list(w.get("panes"))
+            current = any(p.get("block_id") == me for p in panes)
+            panes = [p for p in panes if p.get("block_id") != me]
+            main = next((p for p in panes if p.get("block_id") == w.get("focused_block_id")), panes[0] if panes else {})
+            states = [st for st in map(pane_state, panes) if st]
+            state = min(states, key=lambda st: STATE_RANK.get(st, 9)) if states else None
+            cwd, program, title = describe(main)
+            label = w.get("label") or ""
+            if DEFAULT_TAB_NAME.match(label) or not label:
+                # Terminal titles are often just "28"; the project and program say more.
+                name = " · ".join(x for x in (os.path.basename(cwd), program) if x) or title or label
+                parts = (title, cwd)
+            else:
+                name, parts = label, (cwd, program, title)
+            detail = " · ".join(x for x in parts if x and x != name)
+            others = tuple(" · ".join(x for x in describe(p) if x) for p in panes if p is not main)
+            tabs.append(Tab(s["session_id"], s.get("label") or "", w["window_id"], name, detail, state, current,
+                            tuple(x for x in others if x), label))
+    return tabs
+
+
+# ---------------------------------------------------------------- labels
+
+def assign_labels(window_ids: list[str], saved: dict[str, str], freed: list[str] | tuple = ()) -> tuple[dict[str, str], list[str]]:
+    """Keep each open tab's label; give new tabs the shortest free one.
+
+    `freed` lists labels of closed tabs, oldest first. Among labels of the same
+    length, one that was never used or was freed longest ago goes first, so a
+    stale reflex doesn't land on a different tab.
+    """
+    labels, used = {}, set()
+    for wid in window_ids:
+        label = saved.get(wid)
+        if label in ALL_LABELS and label not in used:
+            labels[wid] = label
+            used.add(label)
+    closed = [label for wid, label in saved.items() if wid not in labels and label in ALL_LABELS and label not in used]
+    freed = [label for label in freed if label in ALL_LABELS and label not in used and label not in closed] + closed
+    age = {label: i for i, label in enumerate(freed)}
+    free = iter(sorted((label for label in ALL_LABELS if label not in used), key=lambda label: (len(label), age.get(label, -1))))
+    for wid in window_ids:
+        if wid not in labels:
+            label = next(free, None)
+            if label is None:
+                break
+            labels[wid] = label
+    taken = set(labels.values())
+    return labels, [label for label in dict.fromkeys(freed) if label not in taken]
+
+
+def load_labels() -> tuple[dict[str, str], list[str]]:
+    try:
+        data = json.loads(LABELS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}, []
+    if not isinstance(data, dict):
+        return {}, []
+    if isinstance(data.get("labels"), dict):
+        return data["labels"], as_list(data.get("freed"))
+    return data, []  # First format: a bare window -> label map.
+
+
+def save_labels(labels: dict[str, str], freed: list[str]) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = LABELS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"labels": labels, "freed": freed}))
+        tmp.replace(LABELS_FILE)
+    except OSError:
+        pass  # Labels still work for this run.
+
+
+# ---------------------------------------------------------------- labels on Rex's tabs
+
+def take_lock(wait: bool):
+    """The lock file, held, or None if a strip already holds it. Released when every holder exits."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    handle = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def rename(items: list[dict], lock=None) -> bool:
+    """Set tab names. True only if every session could be read and no rename was refused."""
+    if not items:
+        return True
+    try:
+        # Its own session and no terminal: closing the pane must not take the rename down with it.
+        # Without REX_BLOCK too: rex refuses to run a script for a pane that has closed.
+        env = {k: v for k, v in os.environ.items() if k not in ("REX_BLOCK", "REX_SESSION")}
+        proc = subprocess.run(["rex", "do", "-e", RENAME_LUA, "--args", json.dumps({"items": items})], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, start_new_session=True,
+                              pass_fds=(lock.fileno(),) if lock else ())
+        return proc.returncode == 0 and json.loads(proc.stdout).get("failed") == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def load_hinted() -> dict[str, dict]:
+    try:
+        data = json.loads(HINTED_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def hint_items(tabs: list[Tab], labels: dict[str, str]) -> tuple[list[dict], dict[str, dict]]:
+    """The renames that show each label on its tab, and what to put back afterwards."""
+    show, undo = [], {}
+    for tab in tabs:
+        label = labels.get(tab.window_id)
+        if label:
+            hint = f"[{label}] {tab.name}"[:128]
+            show.append({"window_id": tab.window_id, "expect": tab.label, "label": hint})
+            # An empty name gives a default-named tab its default back.
+            undo[tab.window_id] = {"hint": hint, "label": "" if DEFAULT_TAB_NAME.match(tab.label) else tab.label}
+    return show, undo
+
+
+def show_hints(tabs: list[Tab], labels: dict[str, str], lock) -> None:
+    show, undo = hint_items(tabs, labels)
+    tmp = HINTED_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(undo))  # Before renaming, so a kill in between is repairable.
+    tmp.replace(HINTED_FILE)
+    # Closing the pane kills this process outright, so a detached helper waits for the lock and
+    # then puts the names back. The rename shares the lock, so the helper also waits for it.
+    subprocess.Popen([sys.executable, os.path.realpath(__file__), "restore", "--wait"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    rename(show, lock)
+
+
+def restore_names() -> bool:
+    """Put real names back on tabs still showing their hint. False if some could not be reached."""
+    undo = load_hinted()
+    items = [{"window_id": wid, "expect": item.get("hint"), "label": item.get("label", "")}
+             for wid, item in undo.items() if isinstance(item, dict)]
+    # Keep the saved names until they are known to be back; the next run retries.
+    if not rename(items):
+        return False
+    HINTED_FILE.unlink(missing_ok=True)
+    return True
+
+
+def unhint(data: dict) -> dict:
+    """Show real names for tabs another strip is hinting right now, without renaming anything."""
+    undo = load_hinted()
+    for s in as_list(data.get("sessions")):
+        for w in as_list(s.get("tabs")):
+            item = undo.get(w.get("window_id"))
+            if isinstance(item, dict) and w.get("label") == item.get("hint"):
+                w["label"] = item.get("label") or "Window 00000000"
+    return data
+
+
+# ---------------------------------------------------------------- board state
+
+def matches(tabs: list[Tab], query: str) -> list[Tab]:
+    terms = query.lower().split()
+    return [t for t in tabs if all(term in t.haystack for term in terms)]
+
+
+class Board:
+    """Key handling. `press` returns the tab to jump to, "quit", or None to keep going."""
+
+    def __init__(self, tabs: list[Tab], labels: dict[str, str], searching: bool = False, compact: bool = False):
+        self.compact = compact and not searching  # A one-line strip; the labels are on Rex's tabs.
+        self.tabs = tabs
+        self.labels = labels
+        self.by_label = {label: t for t in tabs if (label := labels.get(t.window_id))}
+        self.pending = ""
+        self.searching = searching
+        self.query = ""
+        self.selected = 0
+        self.scroll: int | None = None  # First column shown; None opens at the current tab.
+
+    def visible(self) -> list[Tab]:
+        if self.searching:
+            return matches(self.tabs, self.query)
+        if self.pending:
+            return [t for t in self.tabs if self.labels.get(t.window_id, "").startswith(self.pending)]
+        return self.tabs
+
+    def press(self, key: str):
+        return self._search_key(key) if self.searching else self._hint_key(key)
+
+    def _hint_key(self, key: str):
+        if key == "esc":
+            if not self.pending:
+                return "quit"
+            self.pending = ""
+        elif key in ("up", "pgup", "ctrl-p"):
+            if not self.compact:
+                self.scroll = (self.scroll or 0) - 1
+        elif key in ("down", "pgdn", "ctrl-n"):
+            if not self.compact:
+                self.scroll = (self.scroll or 0) + 1
+        elif key == "/" and not self.pending:
+            self.searching, self.query, self.selected, self.compact = True, "", 0, False
+        elif key == "?" and not self.pending:
+            self.compact = False
+        elif len(key) == 1:
+            label = self.pending + key.lower()
+            self.pending = ""
+            if label in self.by_label:
+                return self.by_label[label]
+            if len(label) == 1 and any(known.startswith(label) for known in self.by_label):
+                self.pending = label
+        return None
+
+    def _search_key(self, key: str):
+        found = self.visible()
+        if key == "esc" or (key == "backspace" and not self.query):
+            self.searching, self.query = False, ""
+        elif key == "enter":
+            if found:
+                return found[min(self.selected, len(found) - 1)]
+        elif key in ("up", "ctrl-p"):
+            self.selected = max(0, min(self.selected, len(found) - 1) - 1)
+        elif key in ("down", "ctrl-n"):
+            self.selected = min(max(0, len(found) - 1), self.selected + 1)
+        elif key == "backspace":
+            self.query, self.selected = self.query[:-1], 0
+        elif len(key) == 1 and key.isprintable():
+            self.query, self.selected = self.query + key, 0
+        return None
+
+
+# ---------------------------------------------------------------- rendering
+
+def cells(text: str) -> int:
+    """Columns the text takes on screen; CJK and emoji are two wide."""
+    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def clip(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if cells(text) <= width:
+        return text
+    out, used = "", 0
+    for ch in text:
+        used += cells(ch)
+        if used > width - 1:
+            break
+        out += ch
+    return out + "…"
+
+
+def sgr(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if text else ""
+
+
+def why(tab: Tab, query: str) -> str | None:
+    """The other pane that a search term matched, when the row itself doesn't show it."""
+    shown = f"{tab.session} {tab.name} {tab.detail}".lower()
+    for term in query.lower().split():
+        if term not in shown:
+            return next((f"pane: {text}" for text in tab.panes if term in text.lower()), None)
+    return None
+
+
+def row(board: Board, tab: Tab, width: int, selected: bool) -> str:
+    label = board.labels.get(tab.window_id, "")
+    glyph, color = GLYPH.get(tab.state or "", (" ", "0"))
+    room = max(0, width - 6)
+    name = clip(tab.name + (" (here)" if tab.current else ""), room)
+    detail = clip((board.searching and why(tab, board.query)) or tab.detail, room - cells(name) - 2)
+    pad = " " * max(0, room - cells(name) - (cells(detail) + 2 if detail else 0))
+    if board.pending:
+        hint = sgr("2", label[0]) + sgr("1;33", label[1:])
+    else:
+        hint = sgr("2" if board.searching else "1;33", label) + " " * (2 - len(label))
+    name_style = "1;7" if selected else "1" if tab.current else "0"
+    return f" {hint} {sgr(color, glyph)} {sgr(name_style, name)}{sgr('2', '  ' + detail) if detail else ''}{pad}"
+
+
+def columns(tabs: list[Tab], height: int) -> list[list[tuple[str, Tab | str | None]]]:
+    """Flow tabs into columns in session order. Every column starts with its session's name."""
+    cols, col, session = [], [], None
+    for tab in tabs:
+        new = tab.session_id != session
+        if col and (len(col) == height or (new and len(col) + 3 > height)):
+            cols.append(col)
+            col = []
+        elif new and col:
+            col.append(("gap", None))
+        if new or not col:
+            col.append(("head", tab.session if new else f"{tab.session} (cont.)"))
+        session = tab.session_id
+        col.append(("tab", tab))
+    return cols + [col] if col else cols
+
+
+def render(board: Board, cols: int, rows: int) -> list[str]:
+    """Draw as many columns as fit; the rest are reached by scrolling."""
+    if board.compact:
+        if board.pending:
+            return [sgr("1;33", f" {board.pending}…") + sgr("2", clip("  second key · esc cancel", cols - 4))]
+        return [sgr("1", " Jump") + sgr("2", clip("  press a tab's label · ? board · / search · esc cancel", cols - 6))]
+    found = board.visible()
+    selected = found[min(board.selected, len(found) - 1)] if board.searching and found else None
+    body = max(2, rows - 2)
+    flow = columns(found, body)
+    shown = max(1, min(len(flow), cols // 36))
+    last = max(0, len(flow) - shown)
+
+    def column_of(tab):
+        if tab is None:
+            return 0
+        return next((i for i, col in enumerate(flow) if any(value is tab for _, value in col)), 0)
+
+    if board.searching:
+        first = min(last, max(0, column_of(selected) - shown + 1))
+    elif board.pending:
+        first = 0  # Leave board.scroll alone so esc returns to the same place.
+    else:
+        if board.scroll is None:
+            board.scroll = column_of(next((t for t in found if t.current), None)) - shown + 1
+        first = board.scroll = min(last, max(0, board.scroll))
+    width = max(1, (cols - 2 * (shown - 1)) // shown)
+    lines = []
+    for r in range(body):
+        parts = []
+        for col in flow[first : first + shown]:
+            kind, value = col[r] if r < len(col) else ("gap", None)
+            if kind == "tab":
+                parts.append(row(board, value, width, value is selected))
+            elif kind == "head":
+                text = clip(str(value), width - 1)
+                parts.append(" " + sgr("1;34", text) + " " * (width - 1 - cells(text)))
+            else:
+                parts.append(" " * width)
+        lines.append("  ".join(parts).rstrip())
+    while lines and not lines[-1]:
+        lines.pop()
+    if board.searching:
+        footer = f" /{board.query}▏  {len(found)} of {len(board.tabs)} · enter jump · esc back"
+    elif board.pending:
+        footer = f" {board.pending}…  second key · esc cancel"
+    else:
+        footer = " a-z jump · / search · esc close"
+    if last:
+        more = f" column {first + 1} of {len(flow)}" if shown == 1 else f" columns {first + 1}-{first + shown} of {len(flow)}"
+        footer = more + ("" if board.searching or board.pending else " · ↑↓ scroll") + " ·" + footer  # First, so a narrow pane can't clip it.
+    return lines + ["", sgr("2", clip(footer, cols))]
+
+
+# ---------------------------------------------------------------- terminal
+
+ESCAPES = {"[A": "up", "[B": "down", "OA": "up", "OB": "down", "[5~": "pgup", "[6~": "pgdn"}
+CONTROLS = {"\r": "enter", "\n": "enter", "\x7f": "backspace", "\x08": "backspace",
+            "\x0e": "ctrl-n", "\x10": "ctrl-p", "\x03": "esc", "\x07": "esc"}
+
+
+def parse_keys(data: str) -> list[str]:
+    """Split one read into keys; fast typing and pastes arrive together."""
+    keys, i = [], 0
+    while i < len(data):
+        if data[i] != "\033":
+            keys.append(CONTROLS.get(data[i], data[i]))
+            i += 1
+        elif i + 1 == len(data):
+            keys.append("esc")
+            i += 1
+        elif data[i + 1] == "[":  # CSI: parameters, then one final byte.
+            end = i + 2
+            while end < len(data) and not "@" <= data[end] <= "~":
+                end += 1
+            name = ESCAPES.get(data[i + 1 : end + 1])
+            if name:
+                keys.append(name)
+            i = end + 1
+        else:  # ESC O x, or alt+key: a key the board doesn't use.
+            name = ESCAPES.get(data[i + 1 : i + 3])
+            if name:
+                keys.append(name)
+            i += 3 if data[i + 1] == "O" else 2
+    return keys
+
+
+def read_keys(fd: int, timeout: float = 0.5) -> list[str]:
+    if not select.select([fd], [], [], timeout)[0]:
+        return []
+    data = os.read(fd, 64).decode("utf-8", "ignore")
+    return parse_keys(data) if data else ["esc"]
+
+
+def select_tab(tab: Tab, client: str | None) -> str | None:
+    """Show the tab in the Rex app. Returns an error message on failure."""
+    action = ["do", "session.select", f"session_id={tab.session_id}", f"window_id={tab.window_id}"]
+    # The named client is the app that opened the board; if it has gone, let rex pick the app.
+    message = "couldn't switch tabs"
+    for cmd in ([["rex", "-C", client, *action]] if client else []) + [["rex", *action]]:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as exc:
+            message = str(exc)
+            continue
+        if proc.returncode == 0:
+            return None
+        message = (proc.stderr or proc.stdout).strip() or message
+    return message
+
+
+def expand_pane(session: str | None) -> None:
+    """Grow the strip's floating pane to board size. On failure the board just scrolls in the strip."""
+    me = os.environ.get("REX_BLOCK")
+    if not session or not me:
+        return
+    try:
+        view = json.loads(subprocess.run(["rex", "session", "inspect", session, "--json"],
+                                         capture_output=True, text=True, timeout=5).stdout)
+        for window in as_list(view.get("windows")):
+            for layer in as_list(window.get("layers")):
+                if layer.get("kind") == "floating" and any(b.get("block_id") == me for b in as_list(layer.get("blocks"))):
+                    subprocess.run(["rex", "api", "call", "-s", session, "session.resize_layer",
+                                    json.dumps({"layer_id": layer["layer_id"], "bounds": BOARD_BOUNDS})],
+                                   capture_output=True, timeout=5)
+                    return
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+@contextmanager
+def key_input():
+    """Read keys one at a time, unechoed. Entered before anything slow so typed-ahead keys are kept."""
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)  # The default would throw away keys already typed.
+        yield fd
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def run_ui(board: Board, client: str | None, fd: int) -> int:
+    out = sys.stdout
+    error = None
+    try:
+        out.write("\033[?1049h\033[?25l")
+        while True:
+            size = shutil.get_terminal_size()
+            lines = render(board, size.columns, size.lines - (1 if error else 0))
+            if error:
+                lines.append(sgr("31", clip(" " + error, size.columns)))
+            out.write("\033[H\033[2J" + "\r\n".join(lines[: size.lines]))
+            out.flush()
+            keys = []
+            while not keys and shutil.get_terminal_size() == size:
+                keys = read_keys(fd)
+            if keys:
+                error = None
+            for key in keys:
+                compact = board.compact
+                result = board.press(key)
+                if compact and not board.compact:
+                    # Rex doesn't always set REX_SESSION; the board's own tab says where it is.
+                    expand_pane(next((t.session_id for t in board.tabs if t.current), None))
+                if result == "quit":
+                    return 0
+                if isinstance(result, Tab):
+                    error = select_tab(result, client)
+                    if error is None:
+                        return 0
+                    break
+    finally:
+        out.write("\033[?25h\033[?1049l")
+        out.flush()
+
+
+# ---------------------------------------------------------------- commands
+
+def close_pane() -> None:
+    """Close the pane this runs in. Rex can leave a float open after a quick exit (a label
+    typed before the strip is up, or a second strip that steps aside), so don't rely on it."""
+    me = os.environ.get("REX_BLOCK")
+    if me:
+        env = {k: v for k, v in os.environ.items() if k not in ("REX_BLOCK", "REX_SESSION")}
+        subprocess.Popen(["rex", "block", "close", me], env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def load_board(*, save: bool, searching: bool = False, compact: bool = False) -> Board:
+    data = unhint(gather())
+    tabs = build_tabs(data, os.environ.get("REX_BLOCK"))
+    saved, freed = load_labels()
+    ids = [t.window_id for t in tabs]
+    if any(s.get("unread") for s in as_list(data.get("sessions"))):
+        # A session that couldn't be read hasn't closed its tabs; keep their labels.
+        ids += [wid for wid in saved if wid not in ids]
+    labels, freed = assign_labels(ids, saved, freed)
+    if save:
+        save_labels(labels, freed)
+    return Board(tabs, labels, searching, compact)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    client = None
+    if "--client" in args:
+        i = args.index("--client")
+        client = args[i + 1] if i + 1 < len(args) else None
+        del args[i : i + 2]
+    searching, bar, wait, close = "--search" in args, "--bar" in args, "--wait" in args, "--close-pane" in args
+    args = [a for a in args if a not in ("--search", "--bar", "--wait", "--close-pane")]
+    command = args[0] if args else "ui"
+    if command not in ("ui", "list", "restore"):
+        sys.exit(__doc__)
+    if command == "restore":
+        if not take_lock(wait):
+            sys.exit("rex-jump: a jump strip is open; close it first.")
+        if not restore_names():
+            sys.exit("rex-jump: some tab names could not be put back; they are still saved.")
+        return
+    if command == "list":
+        board = load_board(save=False)  # Only the strip and board hand out labels.
+        for tab in board.tabs:
+            print(f"{board.labels.get(tab.window_id, ''):<2}  {tab.session}  {tab.name}  {tab.detail}")
+        return
+
+    def stop(*_):
+        raise SystemExit(1)
+
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, stop)
+    lock = None
+    with key_input() as fd:
+        try:
+            if bar:
+                lock = take_lock(wait=False)
+                if lock is None:  # Another strip is already showing labels.
+                    if close:
+                        close_pane()
+                    return
+                # Never hint over hints: if a killed run's names can't be put back, show the board instead.
+                if not restore_names():
+                    lock.close()
+                    lock, bar = None, False
+            board = load_board(save=True, searching=searching, compact=bar)
+            if bar:
+                show_hints(board.tabs, board.labels, lock)
+            code = run_ui(board, client, fd)
+        except Exception as exc:  # A float pane closes on exit, so say why first.
+            print(f"rex-jump: {exc}", file=sys.stderr)
+            input("Press enter to close. ")
+            code = 1
+        finally:
+            for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+                signal.signal(sig, signal.SIG_IGN)
+            if lock:
+                restore_names()
+    if close and code == 0:  # After a failure the message stays up until Enter.
+        close_pane()
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

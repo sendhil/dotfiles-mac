@@ -103,7 +103,7 @@ rex.action{
 rex.bind("ctrl+a>ctrl+a", "jump_attention")
 
 -- Open a CLI picker in a centered floating pane over the current tab; closes when the picker exits.
-local function open_float_picker(ctx, label, cmd, shell)
+local function open_float_picker(ctx, label, cmd, shell, bounds)
   local split, err = rex.session.new_split{
     anchor_id = ctx.block_id,
     direction = "horizontal",
@@ -117,7 +117,7 @@ local function open_float_picker(ctx, label, cmd, shell)
   }
   if err ~= nil then error(err, 0) end
   local block_id = split.block_ids[1]
-  local _, ferr = rex.session.float_block{ block_id = block_id, bounds = { 0.08, 0.08, 0.84, 0.84 } }
+  local _, ferr = rex.session.float_block{ block_id = block_id, bounds = bounds or { 0.08, 0.08, 0.84, 0.84 } }
   if ferr ~= nil then rex.log("warn", label .. ": couldn't float picker: " .. ferr) end
   rex.session.focus_block{ block_id = block_id }
   return { block_id = block_id }
@@ -266,6 +266,28 @@ rex.action{
   end,
 }
 
+-- Jump: every tab in every session gets a home-row label, shown on the tab itself
+-- while a small strip waits for the key (rex/.local/bin/rex-jump). ? grows the strip into a board.
+local JUMP_BOOTSTRAP = 'PATH="$HOME/.local/bin:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH; exec "$HOME/.local/bin/rex-jump" "$@"'
+
+rex.action{
+  name  = "jump_to_tab",
+  title = "Jump to Tab…",
+  description = "Label every tab with one or two keys; press a label to go there, ? for the board, / to search (rex-jump).",
+  category = "Sessions",
+  keywords = "jump easymotion leap hint label switch tab board rex-jump",
+  run   = function(ctx, args)
+    local cmd = { "/bin/sh", "-c", JUMP_BOOTSTRAP, "rex-jump", "ui", "--bar", "--close-pane" }
+    if ctx.client_id then cmd[#cmd + 1] = "--client"; cmd[#cmd + 1] = ctx.client_id end
+    return open_float_picker(ctx, "rex-jump", cmd, "none", { 0.3, 0.86, 0.4, 0.1 })
+  end,
+}
+rex.bind("ctrl+a>s", "jump_to_tab")
+
+-- Back and forward through visited panes, across tabs and sessions (vim's jump list keys).
+rex.bind("ctrl+a>o", "client.navigate.back")
+rex.bind("ctrl+a>i", "client.navigate.forward")
+
 -- Pane focus after the ctrl+a prefix: arrows and vim keys
 for key, dir in pairs({ left = "left", right = "right", up = "up", down = "down", h = "left", j = "down", k = "up", l = "right" }) do
   rex.bind("ctrl+a>" .. key, "pane.focus", { direction = dir })
@@ -391,3 +413,22 @@ rex.action{
   end,
 }
 rex.bind("alt+cmd+enter", "float_centered")
+
+-- Mission Control native triage & record actions (`mc_triage`, `mc_record`).
+do
+  local home = os.getenv("HOME") or ""
+  for _, rel in ipairs({
+    "/.pi/agent/skills/mission-control/scripts/mc-rex.lua",
+    "/.claude/skills/mission-control/scripts/mc-rex.lua",
+  }) do
+    local p = home .. rel
+    local f = io.open(p, "r")
+    if f then
+      f:close()
+      dofile(p)
+      rex.bind("ctrl+a>t", "mc_triage")
+      rex.bind("ctrl+a>d", "mc_record")
+      break
+    end
+  end
+end

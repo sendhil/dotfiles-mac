@@ -1,3 +1,17 @@
+# Rex jump
+
+**Jump to Tab…** (`ctrl+a` then `s`) shows a label on every tab in every session, on the tab itself (`[k] Lightspeed`), and a small strip at the bottom waits for the key. Press the label to go there; Esc cancels. The tab names go back as soon as the strip closes. Labels are one key for the first 19 tabs and two keys (starting with `z x c v b n m`) after that. A tab keeps its label until it closes, and a closed tab's label is the last of its length to be handed out again. Keys typed while the strip is opening are kept, so `ctrl+a` `s` `k` in one burst works.
+
+Press `?` to grow the strip into a board of every tab. Each row shows the tab's project, program, terminal title, and whether it is blocked, failed, finished, working or snoozed. After the first key of a two-key label, only its tabs are shown. Up and Down scroll when the board doesn't fit.
+
+Press `/` to search session, name, directory, program and title of every pane in a tab. Enter goes to the highlighted match; Up and Down move it; Esc goes back.
+
+`ctrl+a` `o` and `ctrl+a` `i` are Rex's own Back and Forward through visited panes, across tabs and sessions.
+
+While the strip is open the tab names really are changed, so other apps attached to the same server see the labels too. The real names are saved first in `~/.local/share/rex-jump/hinted.json`. A tab is only renamed back while it still shows its label, so a name you change in the meantime is kept. If the strip's pane is closed, a helper puts the names back; if that fails too, the next jump or `rex-jump restore` does, and until then `ctrl+a` `s` opens the board without relabelling anything. Only one strip runs at a time. A tab that is closed while labelled and then reopened with Undo Close keeps its label in its name, and a tab archived while labelled is saved under the labelled name.
+
+Install `~/.local/bin/rex-jump`, `uv`, Python 3.11+ and `rex`. Labels are stored per host in `~/.local/share/rex-jump/labels.json` (override the directory with `REX_JUMP_DIR`). On a remote context the strip runs on that server and labels its tabs. `rex-jump list` prints the labelled tabs without assigning or renaming anything, and `rex-jump ui` without `--bar` opens the board without touching tab names.
+
 # Rex archive
 
 - **Archive This Tab…** shows the invoking tab and its programs before saving and closing it. The last tab is saved as a whole session. Switching focus while deciding does not retarget the action.
