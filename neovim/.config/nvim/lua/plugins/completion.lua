@@ -137,6 +137,11 @@ return {
 					cmd = { "nil" },
 					filetypes = { "nix" },
 				},
+				quint = {
+					cmd = { "quint-language-server", "--stdio" },
+					filetypes = { "quint" },
+					root_markers = { ".git" },
+				},
 			}
 
 			for server, config in pairs(servers) do
