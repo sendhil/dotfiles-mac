@@ -24,6 +24,9 @@ Usage
            [--close-pane]                              and close the pane it ran in when done
   rex-jump list                                        print the labelled tabs
   rex-jump restore                                     put back tab names a killed --bar run left behind
+  rex-jump hint --pane BLOCK                           label the tabs ahead of the strip starting in BLOCK
+                                                       (that strip is run with --hinted), and put the names
+                                                       back once it has gone
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ import signal
 import subprocess
 import sys
 import termios
+import time
 import tty
 import unicodedata
 from contextlib import contextmanager
@@ -49,6 +53,7 @@ LABELS_FILE = STATE_DIR / "labels.json"
 HINTED_FILE = STATE_DIR / "hinted.json"  # Real tab names while --bar shows labels on them.
 LOCK_FILE = STATE_DIR / "lock"  # Held while a strip, or a rename it started, is alive.
 BOARD_BOUNDS = [0.08, 0.08, 0.84, 0.84]
+IDLE_SECONDS = 10  # With labels on the tabs, a strip nobody types into gives up; the board gets three times this.
 
 # One-key labels never start a two-key label, so no key press is ambiguous.
 SINGLE = "asdfghjklqwertyuiop"
@@ -64,9 +69,41 @@ GLYPH = {"blocked": ("●", "31"), "error": ("✖", "31"), "failed": ("✖", "31
          "done": ("✔", "32"), "working": ("…", "33"), "snoozed": ("z", "2")}
 
 # A script is attached to its own session only, so attach to the rest to read them.
+# With args.hint = {labels = {window_id = label}, undo = path, me = block_id} it also shows
+# those labels on the tabs in the same call, which saves a second round trip. It writes what
+# to put back to `undo` first, and renames nothing if that fails. tab_name mirrors build_tabs.
 GATHER_LUA = r"""
 local T = "com.superlogical.terminal"
-local out = {}
+local H = rex.args and rex.args.hint
+local DEFAULT = "^Window " .. string.rep("[0-9a-f]", 8) .. "$"
+local SHELLS = { zsh = 1, bash = 1, fish = 1, sh = 1, dash = 1, nu = 1, tcsh = 1, ksh = 1, login = 1 }
+local function tab_name(w, panes)
+  local label = w.label or ""
+  if label ~= "" and not label:match(DEFAULT) then return label end
+  local main, first
+  for _, p in ipairs(panes) do
+    if p.block_id ~= H.me then
+      first = first or p
+      if p.block_id == w.focused_block_id then main = p end
+    end
+  end
+  main = main or first or {}
+  local cwd, parts = main.cwd or "", {}
+  local base = (main.home and main.home ~= "" and cwd == main.home) and "~" or cwd:match("([^/]*)$")
+  local program = (main.program or ""):gsub("^%-+", ""):match("([^/]*)$")
+  if base ~= "" then parts[#parts + 1] = base end
+  if program ~= "" and not SHELLS[program] then parts[#parts + 1] = program end
+  if #parts > 0 then return table.concat(parts, " · ") end
+  local title = (main.title or ""):match("^%s*(.-)%s*$")
+  return title ~= "" and title or label
+end
+local function shorten(text)  -- at most 128 bytes, never cutting a character in half
+  if #text <= 128 then return text end
+  local n = 128
+  while n > 0 and text:byte(n + 1) >= 0x80 and text:byte(n + 1) < 0xC0 do n = n - 1 end
+  return text:sub(1, n)
+end
+local out, todo, undo, hinted = {}, {}, {}, {}
 for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
   local sid = s.session_id
   local view = rex.session.view{ session_id = sid }
@@ -98,10 +135,28 @@ for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
       end
     end
     tabs[#tabs + 1] = { window_id = w.window_id, label = w.label, focused_block_id = w.focused_block_id, panes = panes }
+    local key = H and H.labels[w.window_id]
+    if key then
+      local label = w.label or ""
+      local hint = shorten("[" .. key .. "] " .. tab_name(w, panes))
+      todo[#todo + 1] = { session_id = sid, window_id = w.window_id, label = hint }
+      -- An empty name gives a default-named tab its default back.
+      undo[w.window_id] = { hint = hint, label = label:match(DEFAULT) and "" or label }
+    end
   end
   out[#out + 1] = { session_id = sid, label = s.label, tabs = tabs, unread = unread }
 end
-return { sessions = out }
+if #todo > 0 then
+  local file = io.open(H.undo .. ".tmp", "w")
+  local saved = file and file:write(rex.json.encode(undo)) and file:close() and os.rename(H.undo .. ".tmp", H.undo)
+  if saved then
+    for _, item in ipairs(todo) do
+      local _, err = rex.call("session.set_window_label", item)
+      if not err then hinted[item.window_id] = item.label end
+    end
+  end
+end
+return { sessions = out, hinted = hinted }
 """
 
 
@@ -159,6 +214,20 @@ def as_list(value) -> list:
 
 def gather() -> dict:
     proc = subprocess.run(["rex", "do", "-e", GATHER_LUA], capture_output=True, text=True, timeout=15)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or "rex do failed")
+    return json.loads(proc.stdout)
+
+
+def gather_and_hint(labels: dict[str, str], lock, me: str | None) -> dict:
+    """gather(), and show `labels` on their tabs in the same call. "hinted" in the result
+    maps each tab that was renamed to the name it now shows. `me` is the strip's pane."""
+    hint = {"labels": labels, "undo": str(HINTED_FILE), "me": me or ""}
+    # Detached like rename(), and for the same reasons: it must outlive a closed pane.
+    env = {k: v for k, v in os.environ.items() if k not in ("REX_BLOCK", "REX_SESSION")}
+    proc = subprocess.run(["rex", "do", "-e", GATHER_LUA, "--args", json.dumps({"hint": hint})], env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, start_new_session=True,
+                          pass_fds=(lock.fileno(),))
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout).strip() or "rex do failed")
     return json.loads(proc.stdout)
@@ -315,16 +384,26 @@ def hint_items(tabs: list[Tab], labels: dict[str, str]) -> tuple[list[dict], dic
     return show, undo
 
 
-def show_hints(tabs: list[Tab], labels: dict[str, str], lock) -> None:
-    show, undo = hint_items(tabs, labels)
-    tmp = HINTED_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(undo))  # Before renaming, so a kill in between is repairable.
-    tmp.replace(HINTED_FILE)
-    # Closing the pane kills this process outright, so a detached helper waits for the lock and
-    # then puts the names back. The rename shares the lock, so the helper also waits for it.
+def start_restore_helper() -> None:
+    """Closing the pane kills this process outright, so a detached helper waits for the lock and
+    then puts the names back. Renames share the lock, so the helper also waits for them."""
     subprocess.Popen([sys.executable, os.path.realpath(__file__), "restore", "--wait"],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    rename(show, lock)
+
+
+def finish_hints(tabs: list[Tab], labels: dict[str, str], hinted, lock) -> None:
+    """Label the tabs gather_and_hint didn't: ones new since the last run, or all of them if
+    it couldn't. `hinted` is what it did rename."""
+    hinted = hinted if isinstance(hinted, dict) else {}
+    show, undo = hint_items(tabs, labels)
+    todo = [dict(item, expect=hinted.get(item["window_id"], item["expect"]))
+            for item in show if hinted.get(item["window_id"]) != item["label"]]
+    if not todo:
+        return
+    tmp = HINTED_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({**load_hinted(), **undo}))  # Before renaming, so a kill in between is repairable.
+    tmp.replace(HINTED_FILE)
+    rename(todo, lock)
 
 
 def restore_names() -> bool:
@@ -631,9 +710,12 @@ def key_input():
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
-def run_ui(board: Board, client: str | None, fd: int) -> int:
+def run_ui(board: Board, client: str | None, fd: int, idle: float | None = None) -> int:
+    """`idle`: close after this many seconds without a key, so labels can't stay on the tabs
+    because the strip lost focus or can't be seen."""
     out = sys.stdout
     error = None
+    last_key = time.monotonic()
     try:
         out.write("\033[?1049h\033[?25l")
         while True:
@@ -645,9 +727,12 @@ def run_ui(board: Board, client: str | None, fd: int) -> int:
             out.flush()
             keys = []
             while not keys and shutil.get_terminal_size() == size:
+                if idle and time.monotonic() - last_key > (idle if board.compact else 3 * idle):
+                    return 0
                 keys = read_keys(fd)
             if keys:
                 error = None
+                last_key = time.monotonic()
             for key in keys:
                 compact = board.compact
                 result = board.press(key)
@@ -678,10 +763,18 @@ def close_pane() -> None:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def load_board(*, save: bool, searching: bool = False, compact: bool = False) -> Board:
-    data = unhint(gather())
-    tabs = build_tabs(data, os.environ.get("REX_BLOCK"))
+def read_tabs(*, save: bool, hint_lock=None, me: str | None = None, helper: bool = True) -> tuple[dict, list[Tab], dict[str, str]]:
+    """Read every tab and give each a label. With `hint_lock` (the held lock), also show the
+    labels on Rex's tabs. `me` is the strip's or board's own pane."""
     saved, freed = load_labels()
+    if hint_lock:
+        if helper:
+            start_restore_helper()  # Before any tab is renamed.
+        # Tabs that already have a label get it in the same call that reads them.
+        data = gather_and_hint(assign_labels(list(saved), saved)[0], hint_lock, me)
+    else:
+        data = unhint(gather())
+    tabs = build_tabs(data, me)
     ids = [t.window_id for t in tabs]
     if any(s.get("unread") for s in as_list(data.get("sessions"))):
         # A session that couldn't be read hasn't closed its tabs; keep their labels.
@@ -689,7 +782,172 @@ def load_board(*, save: bool, searching: bool = False, compact: bool = False) ->
     labels, freed = assign_labels(ids, saved, freed)
     if save:
         save_labels(labels, freed)
+    if hint_lock:
+        finish_hints(tabs, labels, data.get("hinted"), hint_lock)
+    return data, tabs, labels
+
+
+def load_board(*, save: bool, searching: bool = False, compact: bool = False, hint_lock=None) -> Board:
+    _, tabs, labels = read_tabs(save=save, hint_lock=hint_lock, me=os.environ.get("REX_BLOCK"))
     return Board(tabs, labels, searching, compact)
+
+
+# ---------------------------------------------------------------- labelling ahead of the strip
+#
+# A new pane takes Rex a moment to start, so the key binding also starts `rex-jump hint` in the
+# background at once. That process shows the labels, hands what it read to the strip through a
+# file, and puts the names back when the strip is gone, however it went.
+
+def run_files(pane: str) -> tuple[Path, Path]:
+    """Where the labeller leaves its result for the strip in `pane`, and the file the strip
+    holds locked while it is alive."""
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", pane)
+    return STATE_DIR / f"run-{slug}.json", STATE_DIR / f"run-{slug}.alive"
+
+
+def publish(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload))
+    tmp.replace(path)
+
+
+def announce(path: Path):
+    """Called by the strip: hold `path` locked for life, and mark it so a labeller that looks
+    only after the strip has gone can still tell it was here."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle
+
+
+PANE_LUA = r"""
+local unknown = false
+for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
+  local view = rex.session.view{ session_id = s.session_id }
+  if not view then
+    rex.session.attach{ session_id = s.session_id }
+    view = rex.session.view{ session_id = s.session_id }
+  end
+  if not view then unknown = true end
+  for _, w in ipairs((view and view.windows) or {}) do
+    for _, l in ipairs(w.layers or {}) do
+      for _, b in ipairs(l.blocks or {}) do
+        if b.block_id == rex.args.block then return { found = true } end
+      end
+    end
+  end
+end
+return { found = false, unknown = unknown }
+"""
+
+
+def pane_exists(pane: str) -> bool | None:
+    """Whether Rex still has `pane` in some tab. None if that can't be told."""
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in ("REX_BLOCK", "REX_SESSION")}
+        proc = subprocess.run(["rex", "do", "-e", PANE_LUA, "--args", json.dumps({"block": pane})], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        found = json.loads(proc.stdout) if proc.returncode == 0 else {}
+        if found.get("found") is True:
+            return True
+        return None if found.get("unknown") or found.get("found") is not False else False
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def wait_for_strip(path: Path, pane: str, patience: float = 3.0, check_every: float = 2.0) -> None:
+    """Return once the strip has come and gone, never showed up, or has lost its pane.
+
+    A strip can outlive its pane, and then nobody can type into it; so besides the lock it
+    holds while alive, check now and then that Rex still shows the pane. Two misses in a
+    row and the strip is told to stop."""
+    deadline = time.monotonic() + patience
+    seen, misses, next_check = False, 0, 0.0
+    while True:
+        pid = ""
+        with open(path, "a+") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = False
+            except OSError:
+                held = True
+            handle.seek(0)
+            pid = handle.read().strip()
+        if not held and (seen or pid):
+            return  # It was here and has gone.
+        if held and not seen:
+            seen, next_check = True, time.monotonic() + check_every
+        if not seen and time.monotonic() > deadline:
+            return
+        if seen and time.monotonic() >= next_check:
+            misses = misses + 1 if pane_exists(pane) is False else 0
+            if misses >= 2:
+                if pid.isdigit():
+                    try:
+                        os.kill(int(pid), signal.SIGTERM)
+                    except OSError:
+                        pass
+                return
+            next_check = time.monotonic() + check_every
+        time.sleep(0.02 if seen else 0.005)
+
+
+def await_labeller(path: Path, patience: float = 5.0):
+    """Called by the strip. Returns (what the labeller read, None), or (None, lock) if there is
+    no labeller and the strip should do the work itself; lock is None if someone else holds it."""
+    start = time.monotonic()
+    while True:
+        try:
+            return json.loads(path.read_text()), None
+        except (OSError, ValueError):
+            pass
+        waited = time.monotonic() - start
+        if waited > 0.3:  # It holds the lock while it works, so a free lock means it isn't there.
+            lock = take_lock(wait=False)
+            if lock or waited > patience:
+                return None, lock
+        time.sleep(0.005)
+
+
+def hint_ahead(pane: str) -> None:
+    """The background labeller for the strip in `pane`."""
+    def stop(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # A second one must not interrupt putting names back.
+        raise SystemExit(1)
+
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, stop)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    result, alive = run_files(pane)
+    for old in STATE_DIR.glob("run-*"):  # Left by a run that was killed.
+        try:
+            if time.time() - old.stat().st_mtime > 3600:
+                old.unlink()
+        except OSError:
+            pass
+    lock = take_lock(wait=False)
+    if lock is None:  # Another strip is already showing labels.
+        publish(result, {"busy": True})
+        return
+    try:
+        # Never hint over hints: if a killed run's names can't be put back, leave it to the strip,
+        # which finds the lock free, tries for itself and reports what went wrong. Same if Rex fails.
+        if load_hinted() and not restore_names():
+            return
+        try:
+            data, _, labels = read_tabs(save=True, hint_lock=lock, me=pane, helper=False)
+        except Exception:
+            return
+        publish(result, {"data": data, "labels": labels})
+        wait_for_strip(alive, pane)
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        restore_names()
+    for path in (result, alive):
+        path.unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -699,11 +957,22 @@ def main() -> None:
         i = args.index("--client")
         client = args[i + 1] if i + 1 < len(args) else None
         del args[i : i + 2]
+    pane = None
+    if "--pane" in args:
+        i = args.index("--pane")
+        pane = args[i + 1] if i + 1 < len(args) else None
+        del args[i : i + 2]
     searching, bar, wait, close = "--search" in args, "--bar" in args, "--wait" in args, "--close-pane" in args
-    args = [a for a in args if a not in ("--search", "--bar", "--wait", "--close-pane")]
+    ahead = "--hinted" in args  # The binding started `rex-jump hint` for this strip.
+    args = [a for a in args if a not in ("--search", "--bar", "--wait", "--close-pane", "--hinted")]
     command = args[0] if args else "ui"
-    if command not in ("ui", "list", "restore"):
+    if command not in ("ui", "list", "restore", "hint"):
         sys.exit(__doc__)
+    if command == "hint":
+        if not pane:
+            sys.exit("rex-jump: hint needs --pane BLOCK")
+        hint_ahead(pane)
+        return
     if command == "restore":
         if not take_lock(wait):
             sys.exit("rex-jump: a jump strip is open; close it first.")
@@ -721,11 +990,25 @@ def main() -> None:
 
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, stop)
-    lock = None
+    lock = payload = alive = None
+    me = os.environ.get("REX_BLOCK")
     with key_input() as fd:
         try:
-            if bar:
-                lock = take_lock(wait=False)
+            if bar and ahead and me:
+                result, alive_file = run_files(me)
+                alive = announce(alive_file)  # Held until this process ends.
+                payload, lock = await_labeller(result)
+                if payload is None or "data" not in payload:  # No labeller is waiting on these.
+                    result.unlink(missing_ok=True)
+                    alive_file.unlink(missing_ok=True)
+                if payload is not None and payload.get("busy"):  # Another strip is already showing labels.
+                    if close:
+                        close_pane()
+                    return
+                if payload is not None and "data" not in payload:
+                    payload = None  # It couldn't; do the work here.
+            if bar and payload is None:
+                lock = lock or take_lock(wait=False)
                 if lock is None:  # Another strip is already showing labels.
                     if close:
                         close_pane()
@@ -734,10 +1017,11 @@ def main() -> None:
                 if not restore_names():
                     lock.close()
                     lock, bar = None, False
-            board = load_board(save=True, searching=searching, compact=bar)
-            if bar:
-                show_hints(board.tabs, board.labels, lock)
-            code = run_ui(board, client, fd)
+            if payload is not None:
+                board = Board(build_tabs(payload["data"], me), payload["labels"], searching, True)
+            else:
+                board = load_board(save=True, searching=searching, compact=bar, hint_lock=lock if bar else None)
+            code = run_ui(board, client, fd, IDLE_SECONDS if bar else None)
         except Exception as exc:  # A float pane closes on exit, so say why first.
             print(f"rex-jump: {exc}", file=sys.stderr)
             input("Press enter to close. ")
@@ -745,6 +1029,11 @@ def main() -> None:
         finally:
             for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, signal.SIG_IGN)
+            if lock is None and payload is not None and "data" in payload:
+                lock = take_lock(wait=False)  # Free only if the labeller died; then the names are ours to put back.
+                if lock:
+                    for path in run_files(me):
+                        path.unlink(missing_ok=True)
             if lock:
                 restore_names()
     if close and code == 0:  # After a failure the message stays up until Enter.

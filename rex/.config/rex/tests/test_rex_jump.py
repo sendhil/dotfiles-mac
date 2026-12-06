@@ -204,17 +204,40 @@ def hints(mod, tmp_path, monkeypatch):
     return sent, ok, tmp_path / "hinted.json"
 
 
+def test_one_call_reads_the_tabs_and_labels_the_ones_it_knows(mod, hints, monkeypatch):
+    sent, _, saved = hints
+    monkeypatch.setattr(mod, "LABELS_FILE", saved.with_name("labels.json"))
+    mod.save_labels({"window:1": "a", "window:2": "zk", "window:closed": "s"}, [])
+
+    def fake(labels, lock, me):
+        sent.append(("gather", labels))
+        return {**DATA, "hinted": {"window:1": "[a] api · claude", "window:2": "[zk] Deploy"}}
+
+    monkeypatch.setattr(mod, "gather_and_hint", fake)
+    board = mod.load_board(save=True, compact=True, hint_lock=object())
+    # The helper that survives a closed pane starts before any tab is renamed.
+    assert sent[0] == ("helper", ["restore", "--wait"])
+    assert sent[1] == ("gather", {"window:1": "a", "window:2": "zk", "window:closed": "s"})
+    # Only the tab that had no label yet needs a second call.
+    new = board.labels["window:3"]
+    assert sent[2:] == [[{"window_id": "window:3", "expect": "Window 89abcdef", "label": f"[{new}] journal"}]]
+    assert mod.load_hinted()["window:3"] == {"hint": f"[{new}] journal", "label": ""}
+
+
 def test_hints_go_on_the_tabs_and_real_names_come_back(mod, hints):
     sent, ok, saved = hints
     tabs = mod.build_tabs(DATA, me="block:board")
-    mod.show_hints(tabs, {"window:1": "a", "window:2": "zk"}, None)  # window:3 has no label yet
-    # The helper that survives a closed pane starts before any tab is renamed.
-    assert sent[0] == ("helper", ["restore", "--wait"])
-    # Each rename only applies while the tab still has the name that was read.
-    assert sent[1] == [
-        {"window_id": "window:1", "expect": "Window 0123abcd", "label": "[a] api · claude"},
+    labels = {"window:1": "a", "window:2": "zk"}  # window:3 has no label yet
+    saved.write_text('{"window:1": {"hint": "[a] api", "label": ""}}')  # as the first call left it
+    # The first call named one tab differently and missed the other: both are put right.
+    mod.finish_hints(tabs, labels, {"window:1": "[a] api"}, None)
+    # Each rename only applies while the tab still has the name that was read or set.
+    assert sent[0] == [
+        {"window_id": "window:1", "expect": "[a] api", "label": "[a] api · claude"},
         {"window_id": "window:2", "expect": "Deploy", "label": "[zk] Deploy"},
     ]
+    mod.finish_hints(tabs, labels, {"window:1": "[a] api · claude", "window:2": "[zk] Deploy"}, None)
+    assert len(sent) == 1  # nothing left to do
     assert saved.exists()  # survives a kill, so the next run can repair
     ok[0] = False
     assert mod.restore_names() is False and saved.exists()  # a failed restore keeps the real names
@@ -288,3 +311,46 @@ def test_strip_is_one_line_until_asked_for_the_board(mod):
     b.compact = True
     b.press("/")
     assert b.searching and not b.compact
+
+
+def test_a_strip_nobody_types_into_gives_up(mod, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mod, "read_keys", lambda fd: clock.__setitem__(0, clock[0] + 0.5) or [])
+    monkeypatch.setattr(mod.sys, "stdout", __import__("io").StringIO())
+    tabs = mod.build_tabs(DATA)
+    assert mod.run_ui(mod.Board(tabs, {}, compact=True), None, 0, idle=20) == 0
+    assert 20 < clock[0] < 22
+    clock[0] = 0.0
+    assert mod.run_ui(mod.Board(tabs, {}), None, 0, idle=20) == 0  # the board is given longer
+    assert 60 < clock[0] < 62
+
+
+def test_the_labeller_waits_for_the_strip_to_go(mod, tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(mod, "pane_exists", lambda pane: True)
+    path = tmp_path / "run.alive"
+    mod.wait_for_strip(path, "block:1", patience=0.05)  # it never shows up: don't wait for ever
+    strip = mod.announce(path)
+    waiter = threading.Thread(target=mod.wait_for_strip, args=(path, "block:1"))
+    waiter.start()
+    waiter.join(0.2)
+    assert waiter.is_alive()  # the strip is up, so the labels stay
+    strip.close()
+    waiter.join(2)
+    assert not waiter.is_alive()
+    mod.wait_for_strip(path, "block:1", patience=60)  # it came and went before anyone looked
+
+
+def test_the_labeller_stops_a_strip_that_lost_its_pane(mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path)
+    answers = iter([False, None, False, True, False, False])  # only two misses in a row count
+    asked, killed = [], []
+    monkeypatch.setattr(mod, "pane_exists", lambda pane: asked.append(pane) or next(answers))
+    monkeypatch.setattr(mod.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    path = tmp_path / "run.alive"
+    strip = mod.announce(path)
+    mod.wait_for_strip(path, "block:1", check_every=0.01)
+    assert len(asked) == 6 and killed == [(mod.os.getpid(), mod.signal.SIGTERM)]
+    strip.close()

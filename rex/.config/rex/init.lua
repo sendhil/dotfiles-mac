@@ -103,7 +103,8 @@ rex.action{
 rex.bind("ctrl+a>ctrl+a", "jump_attention")
 
 -- Open a CLI picker in a centered floating pane over the current tab; closes when the picker exits.
-local function open_float_picker(ctx, label, cmd, shell, bounds)
+-- `created(block_id)`, if given, runs as soon as the pane exists, before it is floated and focused.
+local function open_float_picker(ctx, label, cmd, shell, bounds, created)
   local split, err = rex.session.new_split{
     anchor_id = ctx.block_id,
     direction = "horizontal",
@@ -117,6 +118,7 @@ local function open_float_picker(ctx, label, cmd, shell, bounds)
   }
   if err ~= nil then error(err, 0) end
   local block_id = split.block_ids[1]
+  if created then created(block_id) end
   local _, ferr = rex.session.float_block{ block_id = block_id, bounds = bounds or { 0.08, 0.08, 0.84, 0.84 } }
   if ferr ~= nil then rex.log("warn", label .. ": couldn't float picker: " .. ferr) end
   rex.session.focus_block{ block_id = block_id }
@@ -279,7 +281,17 @@ rex.action{
   run   = function(ctx, args)
     local cmd = { "/bin/sh", "-c", JUMP_BOOTSTRAP, "rex-jump", "ui", "--bar", "--close-pane" }
     if ctx.client_id then cmd[#cmd + 1] = "--client"; cmd[#cmd + 1] = ctx.client_id end
-    return open_float_picker(ctx, "rex-jump", cmd, "none", { 0.3, 0.86, 0.4, 0.1 })
+    -- A new pane takes a moment to start, so label the tabs from a background process meanwhile.
+    -- The strip waits for it (--hinted), and does the work itself if it never shows up.
+    local ahead
+    if not ctx.server and type(rex.exec) == "table" and rex.exec.start then
+      cmd[#cmd + 1] = "--hinted"
+      ahead = function(block_id)
+        local ok, started, err = pcall(rex.exec.start, { "/bin/sh", "-c", JUMP_BOOTSTRAP, "rex-jump", "hint", "--pane", block_id }, { detach = true })
+        if not ok or not started then rex.log("warn", "rex-jump: couldn't label tabs ahead: " .. tostring(err or started)) end
+      end
+    end
+    return open_float_picker(ctx, "rex-jump", cmd, "none", { 0.3, 0.86, 0.4, 0.1 }, ahead)
   end,
 }
 rex.bind("ctrl+a>s", "jump_to_tab")
