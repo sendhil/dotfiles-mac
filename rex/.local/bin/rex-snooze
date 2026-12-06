@@ -56,17 +56,17 @@ SAFE_TTY_RE = re.compile(r"^/dev/(?:ttys?\d+|pts/\d+)\Z")
 SELF = os.path.realpath(__file__)
 
 DIM, BOLD, RESET = "\033[2m", "\033[1m", "\033[0m"
-GREEN, BLUE, YELLOW, RED, CYAN = "\033[32m", "\033[34m", "\033[33m", "\033[31m", "\033[36m"
+GREEN, BLUE, YELLOW, RED = "\033[32m", "\033[34m", "\033[33m", "\033[31m"
 
-PRESETS: list[tuple[str, str, str]] = [
-    ("5m", "5 minutes", "6"),
-    ("10m", "10 minutes", "7"),
-    ("15m", "15 minutes", "1"),
-    ("30m", "30 minutes", "2"),
-    ("1h", "1 hour", "3"),
-    ("2h", "2 hours", "4"),
-    ("4h", "4 hours", "5"),
-    ("tomorrow", "tomorrow 9:00 AM", "t"),
+PRESETS: list[tuple[str, str]] = [
+    ("5m", "5 minutes"),
+    ("10m", "10 minutes"),
+    ("15m", "15 minutes"),
+    ("30m", "30 minutes"),
+    ("1h", "1 hour"),
+    ("2h", "2 hours"),
+    ("4h", "4 hours"),
+    ("tomorrow", "tomorrow 9:00 AM"),
 ]
 
 
@@ -217,8 +217,7 @@ def _parse_single_token_duration(token: str, now: datetime) -> tuple[int, str] |
             + float(m.group("m") or 0) * 60
             + float(m.group("s") or 0)
         )
-        if total > 0:
-            return _clamp_secs(total), low
+        return (_clamp_secs(total), low) if total > 0 else None
     if re.fullmatch(r"\d+[dhms]", low):
         return MAX_DURATION_SECS, "30d"
     c = _CLOCK_RE.fullmatch(low)
@@ -750,12 +749,12 @@ def render_list(block_id: str | None) -> str:
             f"{YELLOW}✕  unsnooze{RESET}\tunsnooze:{block_id}\t{BOLD}Clear snooze on current pane{RESET}\t  {DIM}({st_lbl}){RESET}"
         )
 
-    for code, desc, hk in PRESETS:
+    for code, desc in PRESETS:
         secs, _, _ = parse_spec("", f"preset:{code}", now=now_dt)
         until_dt = now_dt + timedelta(seconds=secs)
         until_str = until_dt.strftime("%H:%M") if until_dt.date() == now_dt.date() else until_dt.strftime("%a %H:%M")
         rows.append(
-            f"{CYAN}[{hk}]{RESET} {GREEN}⏱  {code:<8}{RESET}\tpreset:{code}\t{BOLD}Snooze {desc}{RESET}\t  {DIM}until {until_str}{RESET}"
+            f"{GREEN}⏱  {code:<8}{RESET}\tpreset:{code}\t{BOLD}Snooze {desc}{RESET}\t  {DIM}until {until_str}{RESET}"
         )
 
     sorted_entries = sorted(
@@ -877,7 +876,10 @@ def cmd_apply(args: list[str]) -> None:
     session_id, block_id, rest = _parse_target_flags(args)
     key = (rest[0] if rest else "").strip() or "preset:30m"
     query = (rest[1] if len(rest) > 1 else "").strip()
+    apply_selection(session_id, block_id, key, query)
 
+
+def apply_selection(session_id: str | None, block_id: str | None, key: str, query: str = "") -> None:
     if key.startswith("unsnooze:") and not query:
         ack_blocks([key.split(":", 1)[1]])
         return
@@ -897,24 +899,46 @@ def cmd_apply(args: list[str]) -> None:
     snooze_block(target_sid, target_bid, secs, label, note)
 
 
+def picker_duration(query: str, now: datetime) -> tuple[int, str, str] | None:
+    token, _, note = _clean_text(query, 200).partition(" ")
+    # A search for “15”, “15 minutes”, or a pane named “Tom” is not a timer.
+    if token.isdecimal() or token.lower() in ("tom", "tmrw"):
+        return None
+    if parsed := _parse_single_token_duration(token, now):
+        return *parsed, note.strip()
+    return None
+
+
+def cmd_pick(args: list[str]) -> None:
+    session_id, block_id, rest = _parse_target_flags(args)
+    key, query = (rest + ["", ""])[:2]
+    if duration := picker_duration(query, datetime.now()):
+        if not block_id:
+            raise RexError("no target pane to snooze")
+        snooze_block(session_id, block_id, *duration)
+    elif key:
+        apply_selection(session_id, block_id, key)
+    else:
+        raise RexError("no match; search for a preset or type a time like 45m")
+
+
 HELP = (
-    "enter snooze/go   1-7/t quick preset   u/x unsnooze\n"
-    "/ custom duration or note (e.g. '45m' or '30m check CI')   esc/q close"
+    "Type a time (45m, 14:30, 30m check CI) or search\n"
+    "↑↓ move   Enter confirm   Esc close"
 )
 
 
 def cmd_header(args: list[str]) -> None:
-    _, _, rest = _parse_target_flags(args)
-    key = rest[0] if rest else "preset:30m"
-    query = (rest[1] if len(rest) > 1 else "").strip()
+    query = args[0] if args else ""
+    now = datetime.now()
     print(HELP)
-    if query:
-        secs, dlabel, note = parse_spec(query, key if key.startswith("preset:") else "preset:30m")
-        until_dt = datetime.now() + timedelta(seconds=secs)
-        until_str = until_dt.strftime("%H:%M:%S" if secs < 60 else "%a %H:%M")
-        note_str = f" — “{note}”" if note else ""
-        print(f"{GREEN}▸ Custom: {BOLD}{dlabel}{RESET}{GREEN} (until {until_str}){note_str}{RESET}")
-    elif STATUS_FILE.exists():
+    if duration := picker_duration(query, now):
+        secs, label, note = duration
+        until = now + timedelta(seconds=secs)
+        fmt = "%a %H:%M:%S" if secs < 60 else "%a %H:%M"
+        detail = f" — {note}" if note else ""
+        print(f"{GREEN}↵ Snooze this pane until {BOLD}{until:{fmt}}{RESET}{GREEN} ({label}){detail}{RESET}")
+    if "--status" in args[1:] and STATUS_FILE.exists():
         print(DIM + STATUS_FILE.read_text(encoding="utf-8").strip() + RESET)
 
 
@@ -930,46 +954,28 @@ def cmd_ui(args: list[str]) -> None:
     if block_id:
         target_flags += f" -b {shlex.quote(block_id)}"
 
-    reload_cmd = f"reload({me} list{target_flags})+transform-header({me} header{target_flags} {{2}} {{q}})+clear-selection"
-    normal_keys = ",".join([*(hk for _, _, hk in PRESETS), "u", "x", "q", "j", "k", "/"])
-
-    def run_or_reload(subcmd: str) -> str:
-        return f"transform:{me} {subcmd} >/dev/null && echo abort || echo {shlex.quote(reload_cmd)}"
-
-    binds = [
-        f"enter:{run_or_reload(f'apply{target_flags} {{2}} {{q}}')}",
-        *[f"{hk}:{run_or_reload(f'apply{target_flags} preset:{code} {{q}}')}" for code, _, hk in PRESETS],
-        f"u:execute-silent({me} ack{target_flags} {{+2}})+{reload_cmd}",
-        f"x:execute-silent({me} ack{target_flags} {{+2}})+{reload_cmd}",
-        f"change:transform-header({me} header{target_flags} {{2}} {{q}})",
-        "j:down",
-        "k:up",
-        "q:abort",
-        f"/:unbind({normal_keys})+change-prompt(duration/note> )",
-        f"esc:transform:[ \"$FZF_PROMPT\" = \"duration/note> \" ] && echo 'clear-query+rebind({normal_keys})+change-prompt(> )' || echo abort",
-    ]
+    header = f"{me} header {{q}}"
+    failure = f"transform-header({header} --status)"
     fzf = [
         "fzf",
         "--ansi",
-        "--disabled",
-        "--multi",
         "--tabstop=1",
         "--delimiter=\t",
         "--with-nth=1,3,4",
         "--layout=reverse",
         "--border=rounded",
         "--border-label= rex snooze ",
-        "--prompt=> ",
-        "--marker=✓ ",
+        "--prompt=Snooze> ",
         "--pointer=▶",
         "--header",
         HELP,
-        "--header-first",
-        "--no-sort",
+        "--info=hidden",
         "--tiebreak=index",
         f"--preview={me} preview{target_flags} {{2}}",
         "--preview-window=right,52%,wrap,<100(down,55%,wrap)",
-        *[f"--bind={b}" for b in binds],
+        f"--bind=change:transform-header({header})",
+        f"--bind=enter:transform:{me} pick{target_flags} {{2}} {{q}} >/dev/null && echo abort || echo {shlex.quote(failure)}",
+        "--bind=esc:abort",
     ]
     result = subprocess.run(fzf, check=False, input=render_list(block_id), text=True)
     if result.returncode not in (0, 1, 130):
@@ -984,6 +990,7 @@ COMMANDS = {
     "ack": cmd_ack,
     "go": cmd_go,
     "apply": cmd_apply,
+    "pick": cmd_pick,
     "header": cmd_header,
     "daemon": cmd_daemon,
 }

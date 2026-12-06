@@ -26,8 +26,13 @@ Archives are workspace snapshots, not suspended processes. They store pane direc
 # Rex snooze
 
 `Snooze Pane…` runs the picker, timer, and PTY operations on the server that
-owns the selected pane. The Mac's Rex configuration routes remote acknowledgement
-to the `snooze_ack` action on that server.
+owns the selected pane. Type to search presets or existing snoozes, or enter a
+time such as `45m`, `14:30`, or `30m check CI` to snooze the current pane. Use
+Up/Down and Enter to select a row, or Enter to confirm the displayed custom time.
+Select **Clear snooze on current pane** to unsnooze it. Esc closes the picker.
+
+The Mac's Rex configuration routes remote acknowledgement to the `snooze_ack`
+action on that server.
 
 Each server needs `rex-snooze` at `~/.local/bin/rex-snooze`, `uv`, Python 3.11
 or later, `rex`, and an `fzf` that supports the picker's `transform` bindings.
