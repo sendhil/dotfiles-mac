@@ -102,24 +102,44 @@ rex.action{
 }
 rex.bind("ctrl+a>ctrl+a", "jump_attention")
 
--- Open a CLI picker in a centered floating pane over the current tab; closes when the picker exits.
--- `created(block_id)`, if given, runs as soon as the pane exists, before it is floated and focused.
+-- Open a CLI picker in a floating pane over the current tab; closes when the picker exits.
+-- `created(block_id)`, if given, runs as soon as the pane exists.
 local function open_float_picker(ctx, label, cmd, shell, bounds, created)
+  local rect = bounds or { 0.08, 0.08, 0.84, 0.84 }
+  local block_layout = rex.layout.block{
+    flavor  = "com.superlogical.terminal.shell",
+    label   = label,
+    options = { command = cmd, shell = shell },
+  }
+  if type(rex.session.new_layer) == "function" then
+    local ok, layer, err = pcall(rex.session.new_layer, {
+      window_id = ctx.window_id,
+      bounds    = rect,
+      focus     = true,
+      layout    = block_layout,
+    })
+    if ok and layer and layer.block_ids and layer.block_ids[1] then
+      local block_id = layer.block_ids[1]
+      if created then created(block_id) end
+      return { block_id = block_id }
+    end
+    if ok and err ~= nil and not tostring(err):find("method_not_found", 1, true) then
+      error(err, 0)
+    end
+  end
+  -- Fallback for older servers without session.new_layer: keep focus=false on new_split so
+  -- focus_block transitions focus onto the pane AFTER float_block creates its floating layer.
   local split, err = rex.session.new_split{
     anchor_id = ctx.block_id,
     direction = "horizontal",
     side      = "after",
-    focus     = true,
-    layout    = rex.layout.block{
-      flavor  = "com.superlogical.terminal.shell",
-      label   = label,
-      options = { command = cmd, shell = shell },
-    },
+    focus     = false,
+    layout    = block_layout,
   }
   if err ~= nil then error(err, 0) end
   local block_id = split.block_ids[1]
   if created then created(block_id) end
-  local _, ferr = rex.session.float_block{ block_id = block_id, bounds = bounds or { 0.08, 0.08, 0.84, 0.84 } }
+  local _, ferr = rex.session.float_block{ block_id = block_id, bounds = rect }
   if ferr ~= nil then rex.log("warn", label .. ": couldn't float picker: " .. ferr) end
   rex.session.focus_block{ block_id = block_id }
   return { block_id = block_id }

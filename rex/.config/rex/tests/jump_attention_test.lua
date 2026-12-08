@@ -29,7 +29,7 @@ rex = {
       return { blocks = blocks[args.session_id] }
     end,
     focus_block = function(args)
-      for _, block in ipairs(blocks[args.session_id] or {}) do
+      for _, block in ipairs(blocks[args.session_id or "session:test"] or {}) do
         if block.block_id == args.block_id then
           focused = args
           return { revision = 1 }
@@ -211,9 +211,45 @@ assert(actions.snooze_pane, "snooze_pane action must be defined")
 local sres = actions.snooze_pane({ session_id = "session:test", block_id = "block:current", server = "work-desktop" }, {})
 assert(sres and sres.block_id == "block:picker", "snooze_pane must return the picker block_id")
 assert(split_called and split_called.anchor_id == "block:current", "snooze_pane must split from ctx.block_id")
+assert(split_called.focus == false, "fallback split must keep focus=false so focus_block takes effect after floating")
 local cmd = split_called.layout.options.command
 assert(split_called.layout.options.shell == "none" and cmd[1] == "/bin/sh" and cmd[2] == "-c", "remote picker must resolve its executable on the target host")
 assert(cmd[5] == "ui" and cmd[6] == "-s" and cmd[7] == "session:test" and cmd[8] == "-b" and cmd[9] == "block:current", "snooze_pane must pass session and block as separate arguments")
 assert(float_called and float_called.block_id == "block:picker", "snooze_pane must float the picker pane")
+assert(focused and focused.block_id == "block:picker", "fallback must focus the floating picker pane")
 print("PASS: snooze_pane opens floating rex-snooze picker with target session and block")
+
+-- When session.new_layer is available, jump_to_tab creates and focuses the floating strip directly.
+local layer_called = nil
+split_called, float_called, focused = nil, nil, nil
+started_cmds = {}
+rex.exec = {
+  start = function(argv, opts)
+    started_cmds[#started_cmds + 1] = { argv = argv, opts = opts }
+    return {}
+  end,
+}
+rex.session.new_layer = function(args)
+  layer_called = args
+  return { layer_id = "layer:jump", block_ids = { "block:jump" } }
+end
+assert(actions.jump_to_tab, "jump_to_tab action must be defined")
+local jres = actions.jump_to_tab({ client_id = "client:mac", session_id = "session:test", window_id = "window:current", block_id = "block:current" }, {})
+assert(jres and jres.block_id == "block:jump", "jump_to_tab must return the floating strip block_id")
+assert(layer_called and layer_called.focus == true, "new_layer must focus the floating strip immediately")
+assert(layer_called.window_id == "window:current", "new_layer must target the active window when provided")
+assert(layer_called.bounds[1] == 0.3 and layer_called.bounds[2] == 0.86, "jump_to_tab must place the strip at the bottom")
+assert(split_called == nil and float_called == nil, "new_layer must not create a temporary tiled split")
+assert(#started_cmds == 1 and started_cmds[1].argv[5] == "hint" and started_cmds[1].argv[6] == "--pane" and started_cmds[1].argv[7] == "block:jump", "must start background labeller for the new floating pane")
+print("PASS: jump_to_tab creates and focuses floating strip via session.new_layer")
+
+-- Older servers returning method_not_found for session.new_layer fall back to split+float+focus.
+rex.session.new_layer = function()
+  return nil, "method_not_found: session.new_layer"
+end
+split_called, float_called, focused = nil, nil, nil
+jres = actions.jump_to_tab({ client_id = "client:mac", session_id = "session:test", block_id = "block:current" }, {})
+assert(jres and jres.block_id == "block:picker", "method_not_found must fall back to new_split+float_block")
+assert(split_called and split_called.focus == false and float_called and focused and focused.block_id == "block:picker", "fallback must float first and then focus")
+print("PASS: jump_to_tab falls back cleanly when server lacks session.new_layer")
 
