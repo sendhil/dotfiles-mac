@@ -462,6 +462,7 @@ do
       f:close()
       dofile(p)
       rex.bind("ctrl+a>t", "mc_triage")
+      rex.bind("ctrl+a>g", "mc_lanes")
       rex.bind("ctrl+a>d", "mc_record")
       break
     end
