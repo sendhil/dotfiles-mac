@@ -5,7 +5,7 @@
 - **Moonlander Mark I (12951:6505):** swap left Command and Control.
 - **Built-in keyboard:** tap Caps Lock for Escape, hold it for Hyper (Command+Control+Option+Shift), and use Option+Tab for Command+Tab.
 - **Both keyboards:** swap Command+Tab and Control+Tab.
-- **Logitech receiver (1133:50504):** reverse the vertical wheel only. In Rex, the side buttons navigate back and forward.
+- **Logitech receivers (1133:50503 and 1133:50504):** reverse the vertical wheel on both mice. Only the 50504 receiver has side buttons mapped to back and forward in Rex.
 
 ## One-time setup on each Mac
 
