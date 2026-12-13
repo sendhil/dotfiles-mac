@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""macOS AppleSMC (with IOHID fallback) temperature widget for SketchyBar. Python stdlib only."""
+import ctypes as C
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import struct
+import sys
+import subprocess
+
+SBAR = shutil.which('sketchybar') or 'sketchybar'
+CACHE_DIR = Path.home() / 'Library/Caches/dotfiles-sketchybar'
+SMC_CACHE = CACHE_DIR / 'smc-temp-keys.json'
+
+CF_UTF8 = 0x08000100
+CF_NUMBER_SINT32 = 3
+HID_TEMP_EVENT = 15
+HID_TEMP_FIELD = 15 << 16
+
+SMC_KERNEL_INDEX = 2
+SMC_CMD_READ_BYTES = 5
+SMC_CMD_READ_INDEX = 8
+SMC_CMD_READ_KEYINFO = 9
+SMC_PREFIXES = (b'Tp', b'Te', b'Tg', b'TC', b'TG', b'TH', b'TB')
+
+
+def c_to_f(celsius):
+    return celsius * 9.0 / 5.0 + 32.0
+
+
+def temp_color(celsius):
+    if celsius >= 96:
+        return '0xfff38ba8'
+    if celsius >= 88:
+        return '0xfffab387'
+    if celsius >= 75:
+        return '0xfff9e2af'
+    return '0xffa6e3a1'
+
+
+def decode_smc_value(data_type, raw):
+    if data_type == b'flt ' and len(raw) == 4:
+        return struct.unpack('<f', raw)[0]
+    if data_type == b'sp78' and len(raw) == 2:
+        return struct.unpack('>h', raw)[0] / 256.0
+    return None
+
+
+def _smc_call(io, conn, inp):
+    out = C.create_string_buffer(80)
+    size = C.c_size_t(80)
+    kr = io.IOConnectCallStructMethod(conn, SMC_KERNEL_INDEX, bytes(inp), 80, out, C.byref(size))
+    if kr != 0 or out.raw[40] != 0:
+        return None
+    return out.raw
+
+
+def _smc_read_key(io, conn, key_bytes, key_info_cache=None):
+    if key_info_cache is not None and key_bytes in key_info_cache:
+        data_size, data_type = key_info_cache[key_bytes]
+    else:
+        inp = bytearray(80)
+        inp[0:4] = key_bytes[::-1]
+        inp[42] = SMC_CMD_READ_KEYINFO
+        inf = _smc_call(io, conn, inp)
+        if not inf:
+            return None, None
+        data_size = struct.unpack('<I', inf[28:32])[0]
+        data_type = inf[32:36][::-1]
+        if key_info_cache is not None:
+            key_info_cache[key_bytes] = (data_size, data_type)
+    if data_size == 0 or data_size > 32:
+        return data_type, None
+    inp = bytearray(80)
+    inp[0:4] = key_bytes[::-1]
+    struct.pack_into('<I', inp, 28, data_size)
+    inp[42] = SMC_CMD_READ_BYTES
+    res = _smc_call(io, conn, inp)
+    if not res:
+        return data_type, None
+    return data_type, res[48:48 + data_size]
+
+
+def _load_smc_key_cache(total_keys):
+    try:
+        data = json.loads(SMC_CACHE.read_text())
+        if data.get('total_keys') == total_keys and isinstance(data.get('keys'), list):
+            return [k.encode('latin1') for k in data['keys'] if isinstance(k, str) and len(k) == 4]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _save_smc_key_cache(total_keys, keys):
+    try:
+        CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = SMC_CACHE.with_suffix('.tmp')
+        tmp.write_text(json.dumps({
+            'total_keys': total_keys,
+            'keys': [k.decode('latin1') for k in keys],
+        }))
+        tmp.replace(SMC_CACHE)
+    except OSError:
+        pass
+
+
+def read_smc_temperatures():
+    """Return list of (smc_key, celsius) from AppleSMC without sudo."""
+    io = C.CDLL('/System/Library/Frameworks/IOKit.framework/IOKit')
+    libc = C.CDLL(None)
+    P = C.c_void_p
+
+    io.IOServiceMatching.argtypes = [C.c_char_p]
+    io.IOServiceMatching.restype = P
+    io.IOServiceGetMatchingService.argtypes = [C.c_uint32, P]
+    io.IOServiceGetMatchingService.restype = C.c_uint32
+    io.IOServiceOpen.argtypes = [C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(C.c_uint32)]
+    io.IOServiceOpen.restype = C.c_int32
+    io.IOServiceClose.argtypes = [C.c_uint32]
+    io.IOServiceClose.restype = C.c_int32
+    io.IOObjectRelease.argtypes = [C.c_uint32]
+    io.IOObjectRelease.restype = C.c_int32
+    io.IOConnectCallStructMethod.argtypes = [C.c_uint32, C.c_uint32, P, C.c_size_t, P, C.POINTER(C.c_size_t)]
+    io.IOConnectCallStructMethod.restype = C.c_int32
+
+    service = io.IOServiceGetMatchingService(0, io.IOServiceMatching(b'AppleSMC'))
+    if not service:
+        return []
+    conn = C.c_uint32(0)
+    try:
+        if io.IOServiceOpen(service, libc.mach_task_self(), 0, C.byref(conn)) != 0:
+            return []
+    finally:
+        io.IOObjectRelease(service)
+
+    readings = []
+    try:
+        _, raw_count = _smc_read_key(io, conn, b'#KEY')
+        if not raw_count or len(raw_count) != 4:
+            return []
+        total_keys = struct.unpack('>I', raw_count)[0]
+        keys = _load_smc_key_cache(total_keys)
+        if keys is None:
+            keys = []
+            for idx in range(total_keys):
+                inp = bytearray(80)
+                inp[42] = SMC_CMD_READ_INDEX
+                struct.pack_into('<I', inp, 44, idx)
+                res = _smc_call(io, conn, inp)
+                if res:
+                    kb = res[0:4][::-1]
+                    if kb[:2] in SMC_PREFIXES:
+                        keys.append(kb)
+            _save_smc_key_cache(total_keys, keys)
+
+        for kb in keys:
+            dt, raw = _smc_read_key(io, conn, kb)
+            if not raw:
+                continue
+            val = decode_smc_value(dt, raw)
+            if val is not None and math.isfinite(val) and 5.0 < val < 130.0:
+                readings.append((kb.decode('latin1', errors='replace'), val))
+    finally:
+        if conn.value:
+            io.IOServiceClose(conn.value)
+    return readings
+
+
+def read_hid_temperatures():
+    """Fallback: return list of (product_name, celsius) from IOHIDEventSystemClient."""
+    cf = C.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    io = C.CDLL('/System/Library/Frameworks/IOKit.framework/IOKit')
+    P = C.c_void_p
+
+    cf.CFRelease.argtypes = [P]
+    cf.CFDictionaryCreateMutable.argtypes = [P, C.c_long, P, P]
+    cf.CFDictionaryCreateMutable.restype = P
+    cf.CFDictionarySetValue.argtypes = [P, P, P]
+    cf.CFNumberCreate.argtypes = [P, C.c_long, P]
+    cf.CFNumberCreate.restype = P
+    cf.CFStringCreateWithCString.argtypes = [P, C.c_char_p, C.c_uint32]
+    cf.CFStringCreateWithCString.restype = P
+    cf.CFStringGetCString.argtypes = [P, C.c_char_p, C.c_long, C.c_uint32]
+    cf.CFStringGetCString.restype = C.c_bool
+    cf.CFArrayGetCount.argtypes = [P]
+    cf.CFArrayGetCount.restype = C.c_long
+    cf.CFArrayGetValueAtIndex.argtypes = [P, C.c_long]
+    cf.CFArrayGetValueAtIndex.restype = P
+
+    io.IOHIDEventSystemClientCreate.argtypes = [P]
+    io.IOHIDEventSystemClientCreate.restype = P
+    io.IOHIDEventSystemClientSetMatching.argtypes = [P, P]
+    io.IOHIDEventSystemClientCopyServices.argtypes = [P]
+    io.IOHIDEventSystemClientCopyServices.restype = P
+    io.IOHIDServiceClientCopyProperty.argtypes = [P, P]
+    io.IOHIDServiceClientCopyProperty.restype = P
+    io.IOHIDServiceClientCopyEvent.argtypes = [P, C.c_int64, C.c_int32, C.c_int64]
+    io.IOHIDServiceClientCopyEvent.restype = P
+    io.IOHIDEventGetFloatValue.argtypes = [P, C.c_uint32]
+    io.IOHIDEventGetFloatValue.restype = C.c_double
+
+    def cfstr(text):
+        return cf.CFStringCreateWithCString(None, text.encode('utf-8'), CF_UTF8)
+
+    client = io.IOHIDEventSystemClientCreate(None)
+    if not client:
+        return []
+
+    readings = []
+    matching = services = k_page = k_usage = v_page = v_usage = k_product = None
+    try:
+        k_page = cfstr('PrimaryUsagePage')
+        k_usage = cfstr('PrimaryUsage')
+        k_product = cfstr('Product')
+        page_num = C.c_int32(0xff00)
+        usage_num = C.c_int32(5)
+        v_page = cf.CFNumberCreate(None, CF_NUMBER_SINT32, C.byref(page_num))
+        v_usage = cf.CFNumberCreate(None, CF_NUMBER_SINT32, C.byref(usage_num))
+        matching = cf.CFDictionaryCreateMutable(None, 0, None, None)
+        cf.CFDictionarySetValue(matching, k_page, v_page)
+        cf.CFDictionarySetValue(matching, k_usage, v_usage)
+        io.IOHIDEventSystemClientSetMatching(client, matching)
+
+        services = io.IOHIDEventSystemClientCopyServices(client)
+        if not services:
+            return []
+        buf = C.create_string_buffer(256)
+        for i in range(cf.CFArrayGetCount(services)):
+            svc = cf.CFArrayGetValueAtIndex(services, i)
+            if not svc:
+                continue
+            ev = io.IOHIDServiceClientCopyEvent(svc, HID_TEMP_EVENT, 0, 0)
+            if not ev:
+                continue
+            try:
+                temp = io.IOHIDEventGetFloatValue(ev, HID_TEMP_FIELD)
+            finally:
+                cf.CFRelease(ev)
+            if not (math.isfinite(temp) and 5.0 < temp < 130.0):
+                continue
+            name = 'sensor'
+            prop = io.IOHIDServiceClientCopyProperty(svc, k_product)
+            if prop:
+                try:
+                    if cf.CFStringGetCString(prop, buf, len(buf), CF_UTF8):
+                        name = buf.value.decode('utf-8', errors='replace')
+                finally:
+                    cf.CFRelease(prop)
+            readings.append((name, temp))
+    finally:
+        for ref in (services, matching, k_page, k_usage, k_product, v_page, v_usage, client):
+            if ref:
+                cf.CFRelease(ref)
+    return readings
+
+
+def summarize_sensors(readings):
+    """Aggregate raw (name, celsius) pairs into cpu_avg, cpu_max, gpu, ssd, battery."""
+    clean = [(n, float(v)) for n, v in readings if math.isfinite(v) and 5.0 < v < 130.0]
+    if not clean:
+        return None
+
+    # Apple Silicon SMC core sensors (Tp* P-cores, Te* E-cores) excluding aggregate Tpx*/Tex*
+    cpu_vals = [v for n, v in clean if n.startswith(('Tp', 'Te')) and not n.startswith(('Tpx', 'Tex'))]
+    if not cpu_vals:
+        cpu_vals = [v for n, v in clean if n.startswith(('Tp', 'Te'))]
+    if not cpu_vals:
+        # Intel SMC CPU proximity / die keys (TC0P, TC0D, TC0E, TC0F, TCXC)
+        cpu_vals = [v for n, v in clean if n.startswith('TC') and len(n) == 4]
+    if not cpu_vals:
+        # IOHID fallback (PMU tdie* / PMU tdev*)
+        cpu_vals = [v for n, v in clean if n.startswith('PMU tdie')]
+    if not cpu_vals:
+        cpu_vals = [v for n, v in clean if 'die' in n.lower() or 'cpu' in n.lower()]
+    if not cpu_vals:
+        cpu_vals = [v for n, v in clean if n.startswith('PMU tdev')]
+    if not cpu_vals:
+        cpu_vals = [v for _, v in clean]
+
+    gpu_vals = [v for n, v in clean if n.startswith(('Tg', 'TG'))]
+    ssd_vals = [v for n, v in clean if n.startswith('TH') or 'nand' in n.lower() or 'ssd' in n.lower()]
+    bat_vals = [v for n, v in clean if n.startswith('TB') or 'battery' in n.lower()]
+
+    return {
+        'cpu_avg_c': sum(cpu_vals) / len(cpu_vals),
+        'cpu_max_c': max(cpu_vals),
+        'gpu_c': sum(gpu_vals) / len(gpu_vals) if gpu_vals else None,
+        'ssd_c': sum(ssd_vals) / len(ssd_vals) if ssd_vals else None,
+        'battery_c': sum(bat_vals) / len(bat_vals) if bat_vals else None,
+    }
+
+
+def properties(summary):
+    if not summary:
+        return ['drawing=off']
+    avg_c = summary['cpu_avg_c']
+    avg_f = round(c_to_f(avg_c))
+    return [
+        'drawing=on',
+        f'icon.color={temp_color(avg_c)}',
+        f'label={avg_f}°F',
+    ]
+
+
+def popup_items(summary, item_name):
+    if not summary:
+        return []
+    avg_f = round(c_to_f(summary['cpu_avg_c']))
+    max_f = round(c_to_f(summary['cpu_max_c']))
+    args = [
+        '--set', f'{item_name}.cpu',
+        f'label=CPU: {avg_f}°F (peak {max_f}°F)',
+        f'icon.color={temp_color(summary["cpu_avg_c"])}',
+    ]
+    for key, label in (('gpu_c', 'GPU'), ('ssd_c', 'SSD'), ('battery_c', 'Battery')):
+        suffix = 'bat' if key == 'battery_c' else key.split('_')[0]
+        val = summary.get(key)
+        if val is not None:
+            args += ['--set', f'{item_name}.{suffix}', 'drawing=on', f'label={label}: {round(c_to_f(val))}°F']
+        else:
+            args += ['--set', f'{item_name}.{suffix}', 'drawing=off']
+    return args
+
+
+def read_summary():
+    try:
+        smc = read_smc_temperatures()
+    except OSError:
+        smc = []
+    summary = summarize_sensors(smc)
+    if summary:
+        return summary
+    try:
+        return summarize_sensors(read_hid_temperatures())
+    except OSError:
+        return None
+
+
+def main():
+    item_name = os.environ.get('NAME', 'mocha.temp')
+    if '--dump' in sys.argv:
+        print(read_summary())
+        return
+
+    if os.environ.get('SENDER') == 'mouse.exited.global':
+        subprocess.run([SBAR, '--set', item_name, 'popup.drawing=off'], check=False, timeout=5)
+        return
+
+    summary = read_summary()
+    args = ['--set', item_name, *properties(summary), *popup_items(summary, item_name)]
+    subprocess.run([SBAR, *args], check=False, timeout=5)
+
+
+if __name__ == '__main__':
+    main()

@@ -64,6 +64,35 @@ sketchybar --add item mocha.network right \
     click_script="open 'x-apple.systempreferences:com.apple.Network-Settings.extension'" \
   --subscribe mocha.network wifi_change system_woke
 
+sketchybar --add item mocha.disk right \
+  --set mocha.disk icon=󰋊 icon.color=0xff74c7ec update_freq=60 \
+    background.drawing=on script="'$PLUGIN_DIR/status.sh' disk" \
+    click_script="open 'x-apple.systempreferences:com.apple.settings.Storage'" \
+  --subscribe mocha.disk system_woke
+
+sketchybar --add item mocha.temp right \
+  --set mocha.temp icon=󰔏 icon.color=0xffa6e3a1 update_freq=10 \
+    background.drawing=on popup.align=right \
+    script="python3 '$PLUGIN_DIR/temp.py'" \
+    click_script="sketchybar --set mocha.temp popup.drawing=toggle" \
+  --subscribe mocha.temp mouse.exited.global system_woke
+sketchybar --add item mocha.temp.cpu popup.mocha.temp \
+  --set mocha.temp.cpu icon=󰘚 icon.color=0xffa6e3a1 label="CPU: --" background.drawing=off \
+    label.padding_right=12
+sketchybar --add item mocha.temp.gpu popup.mocha.temp \
+  --set mocha.temp.gpu icon=󰢮 icon.color=0xffcba6f7 label="GPU: --" background.drawing=off \
+    label.padding_right=12
+sketchybar --add item mocha.temp.ssd popup.mocha.temp \
+  --set mocha.temp.ssd icon=󰋊 icon.color=0xff74c7ec label="SSD: --" background.drawing=off \
+    label.padding_right=12
+sketchybar --add item mocha.temp.bat popup.mocha.temp \
+  --set mocha.temp.bat icon= icon.color=0xff94e2d5 label="Battery: --" background.drawing=off \
+    label.padding_right=12
+sketchybar --add item mocha.temp.activity popup.mocha.temp \
+  --set mocha.temp.activity icon=󰍛 icon.color=0xff89b4fa label="Activity Monitor…" background.drawing=off \
+    label.padding_right=12 \
+    click_script="sketchybar --set mocha.temp popup.drawing=off; open -a 'Activity Monitor'"
+
 # Herdr Menubar is optional; stale or missing app status appears dimmed.
 sketchybar --add event herdr_status_changed dev.herdr.menubar.statusChanged
 sketchybar --add item mocha.herdr right \

@@ -44,6 +44,25 @@ case "$1" in
       sketchybar --set mocha.network icon=󰖪 icon.color=0xfff38ba8
     fi
     ;;
+  disk)
+    target="/System/Volumes/Data"
+    [ -d "$target" ] || target="/"
+    read -r avail_kb cap <<EOF
+$(df -Pk "$target" | awk 'NR==2 { gsub(/%/, "", $5); print $4, $5 }')
+EOF
+    [[ "$avail_kb" =~ ^[0-9]+$ ]] || exit 0
+    [[ "$cap" =~ ^[0-9]+$ ]] || cap=0
+    label="$(awk -v kb="$avail_kb" 'BEGIN {
+      bytes = kb * 1024;
+      if (bytes >= 1000000000000) printf "%.1f TB", bytes / 1000000000000;
+      else if (bytes >= 1000000000) printf "%.0f GB", bytes / 1000000000;
+      else printf "%.0f MB", bytes / 1000000;
+    }')"
+    color=0xff74c7ec
+    if [ "$avail_kb" -lt 48828125 ] || [ "$cap" -ge 85 ]; then color=0xfff9e2af; fi
+    if [ "$avail_kb" -lt 19531250 ] || [ "$cap" -ge 95 ]; then color=0xfff38ba8; fi
+    sketchybar --set mocha.disk icon.color="$color" label="$label"
+    ;;
   front)
     if [ "$SENDER" = front_app_switched ] && [ -n "$INFO" ]; then
       sketchybar --set mocha.front label="$INFO"
