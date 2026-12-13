@@ -71,7 +71,7 @@ sketchybar --add item mocha.disk right \
   --subscribe mocha.disk system_woke
 
 sketchybar --add item mocha.temp right \
-  --set mocha.temp icon=󰔏 icon.color=0xffa6e3a1 update_freq=10 \
+  --set mocha.temp icon=󰔏 icon.color=0xffa6e3a1 update_freq=30 \
     background.drawing=on popup.align=right \
     script="if [ \"\$SENDER\" = mouse.exited.global ]; then exec sketchybar --set mocha.temp popup.drawing=off; else exec python3 -S '$PLUGIN_DIR/temp.py'; fi" \
     click_script="sketchybar --set mocha.temp popup.drawing=toggle; exec python3 -S '$PLUGIN_DIR/temp.py' --popup" \
