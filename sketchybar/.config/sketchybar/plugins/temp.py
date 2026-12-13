@@ -5,15 +5,14 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 import sys
 
-SBAR = shutil.which('sketchybar') or 'sketchybar'
+SBAR = 'sketchybar'
 CACHE_DIR = Path.home() / 'Library/Caches/dotfiles-sketchybar'
 SMC_CACHE = CACHE_DIR / 'smc-temp-keys.json'
-SMC_CACHE_VERSION = 2
+SMC_CACHE_VERSION = 4
 
 CF_UTF8 = 0x08000100
 CF_NUMBER_SINT32 = 3
@@ -25,6 +24,7 @@ SMC_CMD_READ_BYTES = 5
 SMC_CMD_READ_INDEX = 8
 SMC_CMD_READ_KEYINFO = 9
 SMC_PREFIXES = (b'Tp', b'Te', b'Tg', b'TC', b'TG', b'TH', b'TB')
+SMC_CPU_PREFIXES = (b'Tp', b'Te', b'TC')
 SMC_TEMP_TYPES = (b'flt ', b'sp78')
 
 
@@ -97,7 +97,8 @@ def _load_smc_key_cache(total_keys):
     try:
         data = json.loads(SMC_CACHE.read_text())
         if (
-            data.get('version') != SMC_CACHE_VERSION
+            not isinstance(data, dict)
+            or data.get('version') != SMC_CACHE_VERSION
             or data.get('total_keys') != total_keys
             or data.get('prefixes') != _prefix_tag()
         ):
@@ -139,7 +140,15 @@ def _save_smc_key_cache(total_keys, key_info_cache):
         pass
 
 
-def read_smc_temperatures():
+def _is_plain_cpu_key(key_bytes):
+    return key_bytes[:2] in (b'Tp', b'Te') and key_bytes[:3] not in (b'Tpx', b'Tex')
+
+
+def _is_any_cpu_key(key_bytes):
+    return key_bytes[:2] in SMC_CPU_PREFIXES
+
+
+def read_smc_temperatures(include_popup=False):
     """Return list of (smc_key, celsius) from AppleSMC without sudo."""
     io = C.CDLL('/System/Library/Frameworks/IOKit.framework/IOKit')
     libc = C.CDLL(None)
@@ -179,8 +188,7 @@ def read_smc_temperatures():
             return []
         total_keys = struct.unpack('>I', raw_count)[0]
         key_info_cache = _load_smc_key_cache(total_keys)
-        cold_scan = key_info_cache is None
-        if cold_scan:
+        if key_info_cache is None:
             candidate_keys = []
             inp = bytearray(80)
             inp[42] = SMC_CMD_READ_INDEX
@@ -192,25 +200,52 @@ def read_smc_temperatures():
                     if kb[:2] in SMC_PREFIXES:
                         candidate_keys.append(kb)
             key_info_cache = {}
-            valid_temp_cache = {}
+            temp_cache = {}
+            all_readings = []
             for kb in candidate_keys:
                 dt, raw = _smc_read_key(io, conn, kb, key_info_cache=key_info_cache, out=out, size=size)
-                if not raw or dt not in SMC_TEMP_TYPES:
+                if dt not in SMC_TEMP_TYPES or kb not in key_info_cache:
+                    continue
+                dsz, _ = key_info_cache[kb]
+                if not (1 <= dsz <= 32):
+                    continue
+                temp_cache[kb] = key_info_cache[kb]
+                if not raw:
                     continue
                 val = decode_smc_value(dt, raw)
                 if val is not None and math.isfinite(val) and 5.0 < val < 130.0:
-                    readings.append((kb.decode('latin1', errors='replace'), val))
-                    valid_temp_cache[kb] = key_info_cache[kb]
-            _save_smc_key_cache(total_keys, valid_temp_cache)
-            return readings
+                    all_readings.append((kb, val))
+            has_plain_cpu = any(_is_plain_cpu_key(kb) for kb in temp_cache)
+            if has_plain_cpu:
+                temp_cache = {
+                    kb: meta for kb, meta in temp_cache.items()
+                    if _is_plain_cpu_key(kb) or not _is_any_cpu_key(kb)
+                }
+            _save_smc_key_cache(total_keys, temp_cache)
+            return [
+                (kb.decode('latin1', errors='replace'), val)
+                for kb, val in all_readings
+                if include_popup or _is_any_cpu_key(kb)
+            ]
 
+        has_cpu_reading = False
         for kb in key_info_cache:
+            if not include_popup and not _is_any_cpu_key(kb):
+                continue
             dt, raw = _smc_read_key(io, conn, kb, key_info_cache=key_info_cache, out=out, size=size)
             if not raw:
                 continue
             val = decode_smc_value(dt, raw)
             if val is not None and math.isfinite(val) and 5.0 < val < 130.0:
+                if _is_any_cpu_key(kb):
+                    has_cpu_reading = True
                 readings.append((kb.decode('latin1', errors='replace'), val))
+        if not has_cpu_reading:
+            try:
+                SMC_CACHE.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return []
     finally:
         if conn.value:
             io.IOServiceClose(conn.value)
@@ -350,7 +385,7 @@ def summarize_sensors(readings):
 
 def properties(summary):
     if not summary:
-        return ['drawing=off']
+        return ['drawing=on', 'icon.color=0xff6c7086', 'label=--']
     avg_c = summary['cpu_avg_c']
     avg_f = round(c_to_f(avg_c))
     return [
@@ -380,9 +415,9 @@ def popup_items(summary, item_name):
     return args
 
 
-def read_summary():
+def read_summary(include_popup=False):
     try:
-        smc = read_smc_temperatures()
+        smc = read_smc_temperatures(include_popup=include_popup)
     except (OSError, AttributeError):
         smc = []
     summary = summarize_sensors(smc)
@@ -397,15 +432,18 @@ def read_summary():
 def main():
     item_name = os.environ.get('NAME', 'mocha.temp')
     if '--dump' in sys.argv:
-        print(read_summary())
+        print(read_summary(include_popup=True))
         return
 
     if os.environ.get('SENDER') == 'mouse.exited.global':
         subprocess.run([SBAR, '--set', item_name, 'popup.drawing=off'], check=False, timeout=5)
         return
 
-    summary = read_summary()
-    args = ['--set', item_name, *properties(summary), *popup_items(summary, item_name)]
+    include_popup = '--popup' in sys.argv
+    summary = read_summary(include_popup=include_popup)
+    args = ['--set', item_name, *properties(summary)]
+    if include_popup:
+        args += popup_items(summary, item_name)
     subprocess.run([SBAR, *args], check=False, timeout=5)
 
 

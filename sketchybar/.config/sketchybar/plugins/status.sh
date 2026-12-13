@@ -29,8 +29,9 @@ case "$1" in
       "$(dirname "$0")/action.sh" scroll
       exit 0
     fi
-    volume="$(osascript -e 'output volume of (get volume settings)' 2>/dev/null)"
-    muted="$(osascript -e 'output muted of (get volume settings)' 2>/dev/null)"
+    vol_info="$(osascript -e 'get {output volume, output muted} of (get volume settings)' 2>/dev/null)"
+    volume="${vol_info%%, *}"
+    muted="${vol_info##*, }"
     [[ "$volume" =~ ^[0-9]+$ ]] || exit 0
     icon=󰕾
     if [ "$muted" = true ] || [ "$volume" = 0 ]; then icon=󰖁; fi
