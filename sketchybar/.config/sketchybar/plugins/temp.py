@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 import shutil
 import struct
-import sys
 import subprocess
+import sys
 
 SBAR = shutil.which('sketchybar') or 'sketchybar'
 CACHE_DIR = Path.home() / 'Library/Caches/dotfiles-sketchybar'
 SMC_CACHE = CACHE_DIR / 'smc-temp-keys.json'
+SMC_CACHE_VERSION = 2
 
 CF_UTF8 = 0x08000100
 CF_NUMBER_SINT32 = 3
@@ -24,6 +25,7 @@ SMC_CMD_READ_BYTES = 5
 SMC_CMD_READ_INDEX = 8
 SMC_CMD_READ_KEYINFO = 9
 SMC_PREFIXES = (b'Tp', b'Te', b'Tg', b'TC', b'TG', b'TH', b'TB')
+SMC_TEMP_TYPES = (b'flt ', b'sp78')
 
 
 def c_to_f(celsius):
@@ -48,23 +50,27 @@ def decode_smc_value(data_type, raw):
     return None
 
 
-def _smc_call(io, conn, inp):
-    out = C.create_string_buffer(80)
-    size = C.c_size_t(80)
+def _smc_call(io, conn, inp, out=None, size=None):
+    if out is None:
+        out = C.create_string_buffer(80)
+    if size is None:
+        size = C.c_size_t(80)
+    else:
+        size.value = 80
     kr = io.IOConnectCallStructMethod(conn, SMC_KERNEL_INDEX, bytes(inp), 80, out, C.byref(size))
     if kr != 0 or out.raw[40] != 0:
         return None
     return out.raw
 
 
-def _smc_read_key(io, conn, key_bytes, key_info_cache=None):
+def _smc_read_key(io, conn, key_bytes, key_info_cache=None, out=None, size=None):
     if key_info_cache is not None and key_bytes in key_info_cache:
         data_size, data_type = key_info_cache[key_bytes]
     else:
         inp = bytearray(80)
         inp[0:4] = key_bytes[::-1]
         inp[42] = SMC_CMD_READ_KEYINFO
-        inf = _smc_call(io, conn, inp)
+        inf = _smc_call(io, conn, inp, out=out, size=size)
         if not inf:
             return None, None
         data_size = struct.unpack('<I', inf[28:32])[0]
@@ -77,30 +83,57 @@ def _smc_read_key(io, conn, key_bytes, key_info_cache=None):
     inp[0:4] = key_bytes[::-1]
     struct.pack_into('<I', inp, 28, data_size)
     inp[42] = SMC_CMD_READ_BYTES
-    res = _smc_call(io, conn, inp)
+    res = _smc_call(io, conn, inp, out=out, size=size)
     if not res:
         return data_type, None
     return data_type, res[48:48 + data_size]
 
 
+def _prefix_tag():
+    return [p.decode('latin1') for p in SMC_PREFIXES]
+
+
 def _load_smc_key_cache(total_keys):
     try:
         data = json.loads(SMC_CACHE.read_text())
-        if data.get('total_keys') == total_keys and isinstance(data.get('keys'), list):
-            return [k.encode('latin1') for k in data['keys'] if isinstance(k, str) and len(k) == 4]
-    except (OSError, ValueError):
-        pass
-    return None
+        if (
+            data.get('version') != SMC_CACHE_VERSION
+            or data.get('total_keys') != total_keys
+            or data.get('prefixes') != _prefix_tag()
+        ):
+            return None
+        entries = data.get('keys')
+        if not isinstance(entries, dict) or not entries:
+            return None
+        cache = {}
+        for k, meta in entries.items():
+            if not (isinstance(k, str) and len(k) == 4 and isinstance(meta, list) and len(meta) == 2):
+                return None
+            dsz, dtype = meta
+            if type(dsz) is not int or not (1 <= dsz <= 32) or not isinstance(dtype, str) or len(dtype) != 4:
+                return None
+            cache[k.encode('latin1')] = (dsz, dtype.encode('latin1'))
+        return cache or None
+    except (OSError, ValueError, UnicodeEncodeError):
+        return None
 
 
-def _save_smc_key_cache(total_keys, keys):
+def _save_smc_key_cache(total_keys, key_info_cache):
+    if not key_info_cache:
+        return
     try:
         CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = SMC_CACHE.with_suffix('.tmp')
-        tmp.write_text(json.dumps({
+        tmp = SMC_CACHE.with_name(f'{SMC_CACHE.name}.{os.getpid()}.tmp')
+        payload = {
+            'version': SMC_CACHE_VERSION,
             'total_keys': total_keys,
-            'keys': [k.decode('latin1') for k in keys],
-        }))
+            'prefixes': _prefix_tag(),
+            'keys': {
+                kb.decode('latin1'): [dsz, dt.decode('latin1')]
+                for kb, (dsz, dt) in key_info_cache.items()
+            },
+        }
+        tmp.write_text(json.dumps(payload))
         tmp.replace(SMC_CACHE)
     except OSError:
         pass
@@ -112,6 +145,8 @@ def read_smc_temperatures():
     libc = C.CDLL(None)
     P = C.c_void_p
 
+    libc.mach_task_self.argtypes = []
+    libc.mach_task_self.restype = C.c_uint32
     io.IOServiceMatching.argtypes = [C.c_char_p]
     io.IOServiceMatching.restype = P
     io.IOServiceGetMatchingService.argtypes = [C.c_uint32, P]
@@ -136,27 +171,41 @@ def read_smc_temperatures():
         io.IOObjectRelease(service)
 
     readings = []
+    out = C.create_string_buffer(80)
+    size = C.c_size_t(80)
     try:
-        _, raw_count = _smc_read_key(io, conn, b'#KEY')
+        _, raw_count = _smc_read_key(io, conn, b'#KEY', key_info_cache={b'#KEY': (4, b'ui32')}, out=out, size=size)
         if not raw_count or len(raw_count) != 4:
             return []
         total_keys = struct.unpack('>I', raw_count)[0]
-        keys = _load_smc_key_cache(total_keys)
-        if keys is None:
-            keys = []
+        key_info_cache = _load_smc_key_cache(total_keys)
+        cold_scan = key_info_cache is None
+        if cold_scan:
+            candidate_keys = []
+            inp = bytearray(80)
+            inp[42] = SMC_CMD_READ_INDEX
             for idx in range(total_keys):
-                inp = bytearray(80)
-                inp[42] = SMC_CMD_READ_INDEX
                 struct.pack_into('<I', inp, 44, idx)
-                res = _smc_call(io, conn, inp)
+                res = _smc_call(io, conn, inp, out=out, size=size)
                 if res:
                     kb = res[0:4][::-1]
                     if kb[:2] in SMC_PREFIXES:
-                        keys.append(kb)
-            _save_smc_key_cache(total_keys, keys)
+                        candidate_keys.append(kb)
+            key_info_cache = {}
+            valid_temp_cache = {}
+            for kb in candidate_keys:
+                dt, raw = _smc_read_key(io, conn, kb, key_info_cache=key_info_cache, out=out, size=size)
+                if not raw or dt not in SMC_TEMP_TYPES:
+                    continue
+                val = decode_smc_value(dt, raw)
+                if val is not None and math.isfinite(val) and 5.0 < val < 130.0:
+                    readings.append((kb.decode('latin1', errors='replace'), val))
+                    valid_temp_cache[kb] = key_info_cache[kb]
+            _save_smc_key_cache(total_keys, valid_temp_cache)
+            return readings
 
-        for kb in keys:
-            dt, raw = _smc_read_key(io, conn, kb)
+        for kb in key_info_cache:
+            dt, raw = _smc_read_key(io, conn, kb, key_info_cache=key_info_cache, out=out, size=size)
             if not raw:
                 continue
             val = decode_smc_value(dt, raw)
@@ -175,6 +224,10 @@ def read_hid_temperatures():
     P = C.c_void_p
 
     cf.CFRelease.argtypes = [P]
+    cf.CFGetTypeID.argtypes = [P]
+    cf.CFGetTypeID.restype = C.c_ulong
+    cf.CFStringGetTypeID.argtypes = []
+    cf.CFStringGetTypeID.restype = C.c_ulong
     cf.CFDictionaryCreateMutable.argtypes = [P, C.c_long, P, P]
     cf.CFDictionaryCreateMutable.restype = P
     cf.CFDictionarySetValue.argtypes = [P, P, P]
@@ -196,7 +249,7 @@ def read_hid_temperatures():
     io.IOHIDEventSystemClientCopyServices.restype = P
     io.IOHIDServiceClientCopyProperty.argtypes = [P, P]
     io.IOHIDServiceClientCopyProperty.restype = P
-    io.IOHIDServiceClientCopyEvent.argtypes = [P, C.c_int64, C.c_int32, C.c_int64]
+    io.IOHIDServiceClientCopyEvent.argtypes = [P, C.c_int64, P, C.c_uint32]
     io.IOHIDServiceClientCopyEvent.restype = P
     io.IOHIDEventGetFloatValue.argtypes = [P, C.c_uint32]
     io.IOHIDEventGetFloatValue.restype = C.c_double
@@ -211,6 +264,8 @@ def read_hid_temperatures():
     readings = []
     matching = services = k_page = k_usage = v_page = v_usage = k_product = None
     try:
+        key_cb = C.addressof(C.c_byte.in_dll(cf, 'kCFTypeDictionaryKeyCallBacks'))
+        val_cb = C.addressof(C.c_byte.in_dll(cf, 'kCFTypeDictionaryValueCallBacks'))
         k_page = cfstr('PrimaryUsagePage')
         k_usage = cfstr('PrimaryUsage')
         k_product = cfstr('Product')
@@ -218,7 +273,7 @@ def read_hid_temperatures():
         usage_num = C.c_int32(5)
         v_page = cf.CFNumberCreate(None, CF_NUMBER_SINT32, C.byref(page_num))
         v_usage = cf.CFNumberCreate(None, CF_NUMBER_SINT32, C.byref(usage_num))
-        matching = cf.CFDictionaryCreateMutable(None, 0, None, None)
+        matching = cf.CFDictionaryCreateMutable(None, 0, key_cb, val_cb)
         cf.CFDictionarySetValue(matching, k_page, v_page)
         cf.CFDictionarySetValue(matching, k_usage, v_usage)
         io.IOHIDEventSystemClientSetMatching(client, matching)
@@ -226,12 +281,13 @@ def read_hid_temperatures():
         services = io.IOHIDEventSystemClientCopyServices(client)
         if not services:
             return []
+        str_type_id = cf.CFStringGetTypeID()
         buf = C.create_string_buffer(256)
         for i in range(cf.CFArrayGetCount(services)):
             svc = cf.CFArrayGetValueAtIndex(services, i)
             if not svc:
                 continue
-            ev = io.IOHIDServiceClientCopyEvent(svc, HID_TEMP_EVENT, 0, 0)
+            ev = io.IOHIDServiceClientCopyEvent(svc, HID_TEMP_EVENT, None, 0)
             if not ev:
                 continue
             try:
@@ -244,7 +300,7 @@ def read_hid_temperatures():
             prop = io.IOHIDServiceClientCopyProperty(svc, k_product)
             if prop:
                 try:
-                    if cf.CFStringGetCString(prop, buf, len(buf), CF_UTF8):
+                    if cf.CFGetTypeID(prop) == str_type_id and cf.CFStringGetCString(prop, buf, len(buf), CF_UTF8):
                         name = buf.value.decode('utf-8', errors='replace')
                 finally:
                     cf.CFRelease(prop)
@@ -277,7 +333,7 @@ def summarize_sensors(readings):
     if not cpu_vals:
         cpu_vals = [v for n, v in clean if n.startswith('PMU tdev')]
     if not cpu_vals:
-        cpu_vals = [v for _, v in clean]
+        return None
 
     gpu_vals = [v for n, v in clean if n.startswith(('Tg', 'TG'))]
     ssd_vals = [v for n, v in clean if n.startswith('TH') or 'nand' in n.lower() or 'ssd' in n.lower()]
@@ -327,14 +383,14 @@ def popup_items(summary, item_name):
 def read_summary():
     try:
         smc = read_smc_temperatures()
-    except OSError:
+    except (OSError, AttributeError):
         smc = []
     summary = summarize_sensors(smc)
     if summary:
         return summary
     try:
         return summarize_sensors(read_hid_temperatures())
-    except OSError:
+    except (OSError, AttributeError):
         return None
 
 

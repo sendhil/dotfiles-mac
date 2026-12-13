@@ -47,20 +47,21 @@ case "$1" in
   disk)
     target="/System/Volumes/Data"
     [ -d "$target" ] || target="/"
-    read -r avail_kb cap <<EOF
-$(df -Pk "$target" | awk 'NR==2 { gsub(/%/, "", $5); print $4, $5 }')
-EOF
-    [[ "$avail_kb" =~ ^[0-9]+$ ]] || exit 0
-    [[ "$cap" =~ ^[0-9]+$ ]] || cap=0
-    label="$(awk -v kb="$avail_kb" 'BEGIN {
-      bytes = kb * 1024;
-      if (bytes >= 1000000000000) printf "%.1f TB", bytes / 1000000000000;
-      else if (bytes >= 1000000000) printf "%.0f GB", bytes / 1000000000;
-      else printf "%.0f MB", bytes / 1000000;
+    disk_info="$(df -Pk "$target" | awk 'NR==2 {
+      avail_kb = $4 + 0;
+      cap = $5; gsub(/%/, "", cap); cap += 0;
+      bytes = avail_kb * 1024;
+      if (bytes >= 999500000000) label = sprintf("%.1f TB", bytes / 1000000000000);
+      else if (bytes >= 999500000) label = sprintf("%.0f GB", bytes / 1000000000);
+      else label = sprintf("%.0f MB", bytes / 1000000);
+      color = "0xff74c7ec";
+      if (avail_kb < 48828125 || cap >= 85) color = "0xfff9e2af";
+      if (avail_kb < 19531250 || cap >= 95) color = "0xfff38ba8";
+      printf "%s\t%s\n", color, label;
     }')"
-    color=0xff74c7ec
-    if [ "$avail_kb" -lt 48828125 ] || [ "$cap" -ge 85 ]; then color=0xfff9e2af; fi
-    if [ "$avail_kb" -lt 19531250 ] || [ "$cap" -ge 95 ]; then color=0xfff38ba8; fi
+    [ -n "$disk_info" ] || exit 0
+    color="${disk_info%%$'\t'*}"
+    label="${disk_info#*$'\t'}"
     sketchybar --set mocha.disk icon.color="$color" label="$label"
     ;;
   front)
