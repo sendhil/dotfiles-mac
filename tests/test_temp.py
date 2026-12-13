@@ -131,6 +131,15 @@ class TempWidgetTests(unittest.TestCase):
 
         self.assertIsNone(_module.summarize_sensors([('TB0T', 31.0), ('TH0a', 32.0), ('Tg04', 55.0)]))
         self.assertIsNone(_module.summarize_sensors([('Tp01', -127.0)]))
+
+        # Power-gated P-core sentinels (<= 15C or repeated exact 40.0C) are ignored
+        gated = _module.summarize_sensors([
+            ('Tp00', 40.0), ('Tp01', 40.0), ('Tp2Q', 5.2),
+            ('Te04', 55.0), ('Te05', 57.0),
+        ])
+        self.assertAlmostEqual(gated['cpu_avg_c'], 56.0)
+        self.assertAlmostEqual(gated['cpu_max_c'], 57.0)
+
         self.assertEqual(_module.properties(None), ['drawing=on', 'icon.color=0xff6c7086', 'label=--'])
 
     def test_read_summary_falls_back_to_hid_when_smc_fails_or_lacks_cpu(self):

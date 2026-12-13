@@ -213,7 +213,7 @@ def read_smc_temperatures(include_popup=False):
                 if not raw:
                     continue
                 val = decode_smc_value(dt, raw)
-                if val is not None and math.isfinite(val) and 5.0 < val < 130.0:
+                if val is not None and math.isfinite(val) and 15.0 < val < 130.0:
                     all_readings.append((kb, val))
             has_plain_cpu = any(_is_plain_cpu_key(kb) for kb in temp_cache)
             if has_plain_cpu:
@@ -236,7 +236,7 @@ def read_smc_temperatures(include_popup=False):
             if not raw:
                 continue
             val = decode_smc_value(dt, raw)
-            if val is not None and math.isfinite(val) and 5.0 < val < 130.0:
+            if val is not None and math.isfinite(val) and 15.0 < val < 130.0:
                 if _is_any_cpu_key(kb):
                     has_cpu_reading = True
                 readings.append((kb.decode('latin1', errors='replace'), val))
@@ -329,7 +329,7 @@ def read_hid_temperatures():
                 temp = io.IOHIDEventGetFloatValue(ev, HID_TEMP_FIELD)
             finally:
                 cf.CFRelease(ev)
-            if not (math.isfinite(temp) and 5.0 < temp < 130.0):
+            if not (math.isfinite(temp) and 15.0 < temp < 130.0):
                 continue
             name = 'sensor'
             prop = io.IOHIDServiceClientCopyProperty(svc, k_product)
@@ -349,12 +349,17 @@ def read_hid_temperatures():
 
 def summarize_sensors(readings):
     """Aggregate raw (name, celsius) pairs into cpu_avg, cpu_max, gpu, ssd, battery."""
-    clean = [(n, float(v)) for n, v in readings if math.isfinite(v) and 5.0 < v < 130.0]
+    clean = [(n, float(v)) for n, v in readings if math.isfinite(v) and 15.0 < v < 130.0]
     if not clean:
         return None
 
     # Apple Silicon SMC core sensors (Tp* P-cores, Te* E-cores) excluding aggregate Tpx*/Tex*
-    cpu_vals = [v for n, v in clean if n.startswith(('Tp', 'Te')) and not n.startswith(('Tpx', 'Tex'))]
+    # and power-gated P-core cluster sentinel readings (<= 15C or repeated exact 40.0C).
+    tp_vals = [v for n, v in clean if n.startswith('Tp') and not n.startswith('Tpx')]
+    if sum(v == 40.0 for v in tp_vals) >= 2:
+        tp_vals = [v for v in tp_vals if v != 40.0]
+    te_vals = [v for n, v in clean if n.startswith('Te') and not n.startswith('Tex')]
+    cpu_vals = tp_vals + te_vals
     if not cpu_vals:
         cpu_vals = [v for n, v in clean if n.startswith(('Tp', 'Te'))]
     if not cpu_vals:
