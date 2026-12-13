@@ -21,7 +21,7 @@ class RexMouseNavigationTests(unittest.TestCase):
     def assert_navigation_shortcut(self, button, key_code):
         config = json.loads(CONFIG.read_text())
         profiles = {profile["name"]: profile for profile in config["profiles"]}
-        for name in ("ExternalKeyboard", "BuiltInKeyboard"):
+        for name in ("ExternalKeyboard", "BuiltInKeyboard", "Unified"):
             with self.subTest(profile=name):
                 profile = profiles[name]
                 matching = [
