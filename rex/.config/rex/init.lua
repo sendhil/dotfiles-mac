@@ -17,6 +17,9 @@ rex.bind("shift+cmd+left", "client.tab.move", { direction = "backward" })
 rex.bind("shift+cmd+right", "client.tab.move", { direction = "forward" })
 rex.bind("shift+enter", "pane.send_key", { key = "ctrl+j" })
 
+-- Hyper-F opens a new floating pane.
+rex.bind("ctrl+alt+cmd+shift+f", "pane.new_floating")
+
 -- Hyper-M toggles the floating window between minimized and shown.
 rex.bind("ctrl+alt+cmd+shift+m", "pane.minimize_floating")
 
