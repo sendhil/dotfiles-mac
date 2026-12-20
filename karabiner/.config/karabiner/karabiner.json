@@ -9,7 +9,9 @@
                             {
                                 "conditions": [
                                     {
-                                        "bundle_identifiers": ["^com\\.superlogical\\.rex$"],
+                                        "bundle_identifiers": [
+                                            "^com\\.superlogical\\.rex$"
+                                        ],
                                         "type": "frontmost_application_if"
                                     },
                                     {
@@ -40,7 +42,9 @@
                             {
                                 "conditions": [
                                     {
-                                        "bundle_identifiers": ["^com\\.superlogical\\.rex$"],
+                                        "bundle_identifiers": [
+                                            "^com\\.superlogical\\.rex$"
+                                        ],
                                         "type": "frontmost_application_if"
                                     },
                                     {
@@ -150,7 +154,9 @@
                             {
                                 "conditions": [
                                     {
-                                        "bundle_identifiers": ["^com\\.superlogical\\.rex$"],
+                                        "bundle_identifiers": [
+                                            "^com\\.superlogical\\.rex$"
+                                        ],
                                         "type": "frontmost_application_if"
                                     },
                                     {
@@ -181,7 +187,9 @@
                             {
                                 "conditions": [
                                     {
-                                        "bundle_identifiers": ["^com\\.superlogical\\.rex$"],
+                                        "bundle_identifiers": [
+                                            "^com\\.superlogical\\.rex$"
+                                        ],
                                         "type": "frontmost_application_if"
                                     },
                                     {
@@ -331,7 +339,9 @@
                             {
                                 "conditions": [
                                     {
-                                        "bundle_identifiers": ["^com\\.superlogical\\.rex$"],
+                                        "bundle_identifiers": [
+                                            "^com\\.superlogical\\.rex$"
+                                        ],
                                         "type": "frontmost_application_if"
                                     },
                                     {
@@ -362,7 +372,9 @@
                             {
                                 "conditions": [
                                     {
-                                        "bundle_identifiers": ["^com\\.superlogical\\.rex$"],
+                                        "bundle_identifiers": [
+                                            "^com\\.superlogical\\.rex$"
+                                        ],
                                         "type": "frontmost_application_if"
                                     },
                                     {
