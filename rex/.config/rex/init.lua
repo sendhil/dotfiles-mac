@@ -268,6 +268,31 @@ rex.action{
   end,
 }
 
+-- Move the focused session to the top of the session list.
+rex.action{
+  name        = "move_session_to_top",
+  title       = "Move Session to Top",
+  description = "Move the focused session to the top of the session list.",
+  category    = "Sessions",
+  keywords    = "session move top pin first reorder sidebar",
+  run         = function(ctx)
+    local sid = ctx.session_id
+    if not sid then error("Select a session to move it to the top.", 0) end
+    local listed, err = rex.call("session.list")
+    if err ~= nil then error(err, 0) end
+    local first = listed and listed.sessions and listed.sessions[1]
+    if not first or first.session_id == sid then
+      return { moved = false, session_id = sid }
+    end
+    local _, merr = rex.call("session.move", {
+      session_id        = sid,
+      before_session_id = first.session_id,
+    })
+    if merr ~= nil then error(merr, 0) end
+    return { moved = true, session_id = sid, before_session_id = first.session_id }
+  end,
+}
+
 -- Keep the live previews and batch commands in the terminal browser.
 rex.action{
   name  = "archive_sessions",
