@@ -477,22 +477,29 @@ rex.action{
 }
 rex.bind("alt+cmd+enter", "float_centered")
 
--- Mission Control native triage & record actions (`mc_triage`, `mc_record`).
+-- Mission Control: every agent in one panel (`mc_inspector`), the lane list (`mc_triage`) and the
+-- notes card (`mc_record`). All of it is loaded from the installed skill, so nothing here depends
+-- on where claude-config is checked out. The panel also needs mcinspectorkeys.lua beside this file.
+-- Without it, or on a Rex that cannot run it, ctrl+a t opens the mission picker instead.
 do
   local home = os.getenv("HOME") or ""
-  for _, rel in ipairs({
-    "/.pi/agent/skills/mission-control/scripts/mc-rex.lua",
-    "/.claude/skills/mission-control/scripts/mc-rex.lua",
-  }) do
-    local p = home .. rel
-    local f = io.open(p, "r")
-    if f then
-      f:close()
-      dofile(p)
-      rex.bind("ctrl+a>t", "mc_missions")
-      rex.bind("ctrl+a>g", "mc_triage")
-      rex.bind("ctrl+a>d", "mc_record")
-      break
+  local function installed(name)
+    for _, agent in ipairs({ "/.pi/agent", "/.claude" }) do -- same order as mcinspectorkeys.lua
+      local scripts = home .. agent .. "/skills/mission-control/scripts"
+      local f = io.open(scripts .. "/" .. name, "r")
+      if f then
+        f:close()
+        return scripts
+      end
     end
+  end
+  local panel = installed("mc-inspector-plugin.lua")
+  local scripts = panel or installed("mc-rex.lua")
+  if scripts then
+    local enable = dofile(scripts .. "/mc-rex.lua")
+    local opened = panel ~= nil and pcall(enable, panel, "compose")
+    rex.bind("ctrl+a>t", opened and "mc_inspector" or "mc_missions")
+    rex.bind("ctrl+a>g", "mc_triage")
+    rex.bind("ctrl+a>d", "mc_record")
   end
 end

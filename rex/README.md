@@ -1,3 +1,14 @@
+# Mission Control
+
+`ctrl+a` `t` opens a panel with every agent, `ctrl+a` `g` the lane list and `ctrl+a` `d` the notes card. All three come from the Mission Control skill that claude-config installs under `~/.pi/agent/skills` or `~/.claude/skills`; `mcinspectorkeys.lua` only points Rex to it. The panel needs Rex 1.1.0-preview.4. On an older Rex or skill, or before `mcinspectorkeys.lua` is linked, `ctrl+a` `t` opens the mission picker instead.
+
+To update a machine:
+
+1. In claude-config: `git pull --ff-only && ./setup.sh --agent pi`
+2. In this repo: `git pull --ff-only`
+3. The first time only, link the new file beside the `init.lua` that is already linked. "File exists" means it is already there: `ln -s "$(dirname "$(readlink -f ~/.config/rex/init.lua)")/mcinspectorkeys.lua" ~/.config/rex/`
+4. `rex config check && rex config reload`
+
 # Rex jump
 
 **Jump to Tab…** (`ctrl+a` then `s`) shows a label on every tab in every session, on the tab itself (`[k] Lightspeed`), and a small strip at the bottom waits for the key. Press the label to go there; Esc cancels. The tab names go back as soon as the strip closes. Labels are one key for the first 19 tabs and two keys (starting with `z x c v b n m`) after that. A tab keeps its label until it closes, and a closed tab's label is the last of its length to be handed out again. Keys typed while the strip is opening are kept, so `ctrl+a` `s` `k` in one burst works.
