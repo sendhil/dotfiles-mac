@@ -52,6 +52,7 @@ make unstow         # Remove all configurations
 make stow-<package> # Install specific package
 make unstow-<package> # Remove specific package
 make setup-herdr     # Install/apply pinned Radar after offline deployment
+make setup-rex       # Link the Rex config, check it and reload Rex
 make check-herdr     # Verify local Herdr + Radar configuration
 make gitconfig      # Update git aliases
 ```

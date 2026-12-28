@@ -16,6 +16,7 @@ help:
 	@echo "  make prestow         - Clear out files before stowing"
 	@echo "  make setup-herdr     - Deploy Herdr and install/apply pinned Radar"
 	@echo "  make check-herdr     - Verify Herdr/Radar deployment"
+	@echo "  make setup-rex       - Link the Rex config, check it and reload Rex"
 	@echo ""
 	@echo "Available packages:"
 	@echo "  $(PACKAGES)"
@@ -41,6 +42,10 @@ setup-herdr:
 
 check-herdr:
 	@bash ./scripts/setup-herdr-mac.sh --check
+
+.PHONY: setup-rex
+setup-rex:
+	@bash ./scripts/setup-rex.sh
 
 # Pattern rule for individual package stowing
 .PHONY: stow-%

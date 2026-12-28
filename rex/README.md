@@ -2,12 +2,12 @@
 
 `ctrl+a` `t` opens a panel with every agent, `ctrl+a` `g` the lane list and `ctrl+a` `d` the notes card. All three come from the Mission Control skill that claude-config installs under `~/.pi/agent/skills` or `~/.claude/skills`; `mcinspectorkeys.lua` only points Rex to it. The panel needs Rex 1.1.0-preview.4. On an older Rex or skill, or before `mcinspectorkeys.lua` is linked, `ctrl+a` `t` opens the mission picker instead.
 
-To update a machine:
+To update a machine, finish any reply drafts, then:
 
 1. In claude-config: `git pull --ff-only && ./setup.sh --agent pi`
-2. In this repo: `git pull --ff-only`
-3. The first time only, link the new file beside the `init.lua` that is already linked. "File exists" means it is already there: `ln -s "$(dirname "$(readlink -f ~/.config/rex/init.lua)")/mcinspectorkeys.lua" ~/.config/rex/`
-4. `rex config check && rex config reload`
+2. In this repo: `git pull --ff-only && make setup-rex`
+
+`make setup-rex` links whatever is new, checks the config and reloads Rex without restarting its server. It can be run any time and leaves a config that isn't from this repo alone.
 
 # Rex jump
 
