@@ -1,10 +1,10 @@
 # Mission Control
 
-`ctrl+a` `t` opens a panel with every agent, `ctrl+a` `g` the lane list and `ctrl+a` `d` the notes card. All three come from the Mission Control skill that claude-config installs under `~/.pi/agent/skills` or `~/.claude/skills`; `mcinspectorkeys.lua` only points Rex to it. The panel needs Rex 1.1.0-preview.4. On an older Rex or skill, or before `mcinspectorkeys.lua` is linked, `ctrl+a` `t` opens the mission picker instead.
+`ctrl+a` `t` opens a panel with every agent, and `ctrl+a` `shift+x` the Clean up screen, which closes finished missions and tabs and can have them written up for the journal (`x` in the panel opens it too). The older lane list ("Mission: What Needs Me…") and the notes card ("Mission: Record Decision…") are in the palette. All of it comes from the Mission Control skill that claude-config installs under `~/.pi/agent/skills` or `~/.claude/skills`; `mcinspectorkeys.lua` only points Rex to it. The panel needs Rex 1.1.0-preview.4. On an older Rex or skill, or before `mcinspectorkeys.lua` is linked, `ctrl+a` `t` opens the mission picker instead.
 
 To update a machine, finish any reply drafts, then:
 
-1. In claude-config: `git pull --ff-only && ./setup.sh --agent pi`
+1. In claude-config: `git pull --ff-only && ./setup.sh --agent auto`
 2. In this repo: `git pull --ff-only && make setup-rex`
 
 `make setup-rex` links whatever is new, checks the config and reloads Rex without restarting its server. It can be run any time and leaves a config that isn't from this repo alone.
@@ -23,16 +23,12 @@ While the strip is open the tab names really are changed, so other apps attached
 
 Install `~/.local/bin/rex-jump`, `uv`, Python 3.11+ and `rex`. Labels are stored per host in `~/.local/share/rex-jump/labels.json` (override the directory with `REX_JUMP_DIR`). On a remote context the strip runs on that server and labels its tabs. `rex-jump list` prints the labelled tabs without assigning or renaming anything, and `rex-jump ui` without `--bar` opens the board without touching tab names.
 
-# Rex archive
+# Rex archive (being retired)
 
-- **Archive This Tab…** shows the invoking tab and its programs before saving and closing it. The last tab is saved as a whole session. Switching focus while deciding does not retarget the action.
-- **Restore Archived Work…** lists saved tabs and sessions without terminal output. A tab returns to its original session if it still exists; otherwise choose a session or create one.
-- **Open Favorite…** focuses a live workspace or restores its latest linked archive. To favorite an existing archive, session, or tab, highlight it in **Manage Sessions & Archives…** and press **Ctrl-F**; press it again to unstar. Typing still searches. Stars survive restore and re-archive on that host. If a starred tab was archived with its parent session, opening it restores that session and selects the tab. A workspace closed outside the archiver shows as **Missing**, with the option to remove the star. Favorites live in `favorites.sqlite3` beside the archive directories; they are not synced by Git.
-- **Manage Sessions & Archives…** opens the `fzf` browser with previews, bulk archive/restore, and trash. `rex-archive` still opens this browser from a shell.
+Clean up replaces it, so it is no longer in the palette. The command stays until every machine's archives have been looked at. Nothing it saved has been touched.
 
-Native prompts require [Rex custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui) support (control API revision 17). Older installations and remote contexts offer the same scoped archive and restore flows in a terminal picker. In Manage, type normally to search, Tab to mark rows, Ctrl-A to review an archive, Ctrl-R to restore, and Ctrl-X to review trash. Destructive confirmations default to Cancel. Esc backs out. Install `~/.local/bin/rex-archive`, `uv`, Python 3.11+, and `rex` on the owner host; the browser also needs `fzf` with `transform` bindings. After updating the stowed config, run `rex config check && rex config reload`.
-
-Archives are workspace snapshots, not suspended processes. They store pane directories, commands, layout and recent output under `~/.local/share/rex-archive` (override with `REX_ARCHIVE_DIR`). Only a Claude resume command with a matching saved conversation ID runs automatically. Ambiguous agent resumes and ordinary commands are staged for review, including when restoring older archives. On a partial restore, the snapshot stays available; inspect any newly created panes before retrying.
+- `rex-archive` opens the browser: Ctrl-R restores, Ctrl-X reviews trash, Esc leaves. `rex-archive ui-favorites` lists the starred ones.
+- Archives are under `~/.local/share/rex-archive` (override with `REX_ARCHIVE_DIR`): pane directories, commands, layout and recent output, not running processes. Only a Claude resume command with a matching saved conversation ID runs by itself on restore.
 
 # Rex snooze
 
