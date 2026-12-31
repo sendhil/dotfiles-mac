@@ -350,8 +350,8 @@ rex.action{
 }
 rex.bind("alt+cmd+enter", "float_centered")
 
--- Mission Control: every agent in one panel (`mc_inspector`) and the Clean up screen (`mc_close`).
--- Its other actions are in the palette, without keys. All of it is loaded from the installed skill, so nothing here depends
+-- Mission Control: every agent in one panel (`mc_inspector`). Its other actions, such as Clean up
+-- (also x in the panel), are in the palette, without keys. All of it is loaded from the installed skill, so nothing here depends
 -- on where claude-config is checked out. The panel also needs mcinspectorkeys.lua beside this file.
 -- Without it, or on a Rex that cannot run it, ctrl+a t opens the mission picker instead.
 do
@@ -372,6 +372,5 @@ do
     local enable = dofile(scripts .. "/mc-rex.lua")
     local opened = panel ~= nil and pcall(enable, panel, "compose")
     rex.bind("ctrl+a>t", opened and "mc_inspector" or "mc_missions")
-    rex.bind("ctrl+a>shift+x", "mc_close") -- ctrl+a x closes one pane
   end
 end

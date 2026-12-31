@@ -1,6 +1,6 @@
 # Mission Control
 
-`ctrl+a` `t` opens a panel with every agent, and `ctrl+a` `shift+x` the Clean up screen, which closes finished missions and tabs and can have them written up for the journal (`x` in the panel opens it too). The older lane list ("Mission: What Needs Me…") and the notes card ("Mission: Record Decision…") are in the palette. All of it comes from the Mission Control skill that claude-config installs under `~/.pi/agent/skills` or `~/.claude/skills`; `mcinspectorkeys.lua` only points Rex to it. The panel needs Rex 1.1.0-preview.4. On an older Rex or skill, or before `mcinspectorkeys.lua` is linked, `ctrl+a` `t` opens the mission picker instead.
+`ctrl+a` `t` opens a panel with every agent. `x` in the panel, or "Mission: Clean Up…" in the palette, opens the Clean up screen, which closes finished missions and tabs and can have them written up for the journal. The older lane list ("Mission: What Needs Me…") and the notes card ("Mission: Record Decision…") are in the palette. All of it comes from the Mission Control skill that claude-config installs under `~/.pi/agent/skills` or `~/.claude/skills`; `mcinspectorkeys.lua` only points Rex to it. The panel needs Rex 1.1.0-preview.4. On an older Rex or skill, or before `mcinspectorkeys.lua` is linked, `ctrl+a` `t` opens the mission picker instead.
 
 To update a machine, finish any reply drafts, then:
 
