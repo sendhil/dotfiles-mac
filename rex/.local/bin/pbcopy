@@ -1,0 +1,14 @@
+#!/bin/sh
+# pbcopy wrapper: copies to this Mac's clipboard as usual, and inside a Rex
+# pane also emits the terminal clipboard escape sequence (OSC 52) so the text
+# reaches the clipboard of whichever Rex app is viewing the pane.
+# Remove this file to go back to the stock /usr/bin/pbcopy.
+tmp=$(mktemp) || exec /usr/bin/pbcopy "$@"
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+/usr/bin/pbcopy "$@" < "$tmp"
+status=$?
+if [ "$TERM_PROGRAM" = rex ] && [ -s "$tmp" ]; then
+  { printf '\033]52;c;%s\a' "$(base64 < "$tmp" | tr -d '\n')" > /dev/tty; } 2>/dev/null
+fi
+exit $status
